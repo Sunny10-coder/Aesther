@@ -3,14 +3,17 @@
 //! the same DXGI back buffer before it is presented through DirectComposition.
 
 use aether_core::{tokens::GlassParams, AetherError, Result};
+use std::collections::HashMap;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
@@ -36,11 +39,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 const SHADER: &str = include_str!("../../../assets/shaders/glass.hlsl");
+const ICON_PX: u32 = 32;
 
 #[derive(Clone, Debug, Default)]
 pub struct UiResult {
     pub title: String,
     pub detail: String,
+    /// Path whose shell icon is drawn for this row; None draws a glyph tile.
+    pub icon: Option<PathBuf>,
+    /// Single-character glyph used when no icon path is available.
+    pub glyph: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -53,9 +61,11 @@ pub struct WidgetCard {
 #[derive(Clone, Debug, Default)]
 pub struct UiFrame {
     pub query: String,
+    pub placeholder: String,
     pub results: Vec<UiResult>,
     pub selected: usize,
     pub widgets: Vec<WidgetCard>,
+    pub footer: String,
 }
 
 #[repr(C)]
@@ -64,11 +74,17 @@ struct Cb {
     p: GlassParams,
 }
 
+/// Provides 32x32 premultiplied BGRA pixels for a path, or None.
+pub type IconSource = fn(&Path) -> Option<Vec<u8>>;
+
 pub struct Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swapchain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
+    d2d_rt: Option<ID2D1RenderTarget>,
+    icon_cache: HashMap<PathBuf, Option<ID2D1Bitmap>>,
+    icon_source: Option<IconSource>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuffer: ID3D11Buffer,
@@ -235,6 +251,9 @@ impl Renderer {
                 context,
                 swapchain,
                 rtv: None,
+                d2d_rt: None,
+                icon_cache: HashMap::new(),
+                icon_source: None,
                 vs: vs.ok_or(AetherError::Windows(0x80004005))?,
                 ps: ps.ok_or(AetherError::Windows(0x80004005))?,
                 cbuffer: cbuffer.ok_or(AetherError::Windows(0x80004005))?,
@@ -253,12 +272,18 @@ impl Renderer {
                 width,
                 height,
             };
-            r.create_rtv()?;
+            r.create_targets()?;
             if let Err(e) = r.capture_backdrop() {
                 tracing::warn!("initial backdrop capture failed: {e}");
             }
             Ok(r)
         }
+    }
+
+    /// Install the function used to fetch shell icon pixels for result rows.
+    pub fn set_icon_source(&mut self, source: IconSource) {
+        self.icon_source = Some(source);
+        self.icon_cache.clear();
     }
 
     unsafe fn make_backdrop(
@@ -285,12 +310,29 @@ impl Renderer {
         Ok((tex, srv.ok_or(AetherError::Windows(0x80004005))?))
     }
 
-    fn create_rtv(&mut self) -> Result<()> {
+    /// Create the D3D render target view and the Direct2D render target over
+    /// the flip-model back buffer (buffer 0 is always the one to draw into).
+    fn create_targets(&mut self) -> Result<()> {
         unsafe {
             let back: ID3D11Texture2D = self.swapchain.GetBuffer(0).map_err(win)?;
             let mut rtv = None;
             self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(win)?;
             self.rtv = rtv;
+            let surface: IDXGISurface = back.cast().map_err(win)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let rt = self.d2d.CreateDxgiSurfaceRenderTarget(&surface, &props).map_err(win)?;
+            self.d2d_rt = Some(rt);
+            self.icon_cache.clear();
             Ok(())
         }
     }
@@ -331,7 +373,6 @@ impl Renderer {
             let old = SelectObject(mem, bitmap);
             let copied = BitBlt(mem, 0, 0, w, h, screen, wr.left, wr.top, SRCCOPY).is_ok();
             if copied && !bits.is_null() {
-                // GDI leaves alpha at 0; force opaque so premultiplied sampling is correct.
                 let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
                 for a in px.iter_mut().skip(3).step_by(4) {
                     *a = 255;
@@ -382,7 +423,6 @@ impl Renderer {
             self.context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             self.context.Draw(4, 0);
             self.context.PSSetShaderResources(0, Some(&[None]));
-            // Release the D3D RTV binding before Direct2D draws on the same surface.
             self.context.OMSetRenderTargets(None, None);
             self.context.Flush();
             self.draw_ui(ui)?;
@@ -394,7 +434,6 @@ impl Renderer {
     }
 
     unsafe fn text(
-        &self,
         rt: &ID2D1RenderTarget,
         text: &str,
         r: D2D_RECT_F,
@@ -407,33 +446,52 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn panel(&self, rt: &ID2D1RenderTarget, r: D2D_RECT_F, color: D2D1_COLOR_F, radius: f32) -> Result<()> {
+    unsafe fn panel(rt: &ID2D1RenderTarget, r: D2D_RECT_F, color: D2D1_COLOR_F, radius: f32) -> Result<()> {
         let brush = rt.CreateSolidColorBrush(&color, None).map_err(win)?;
         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
         Ok(())
     }
 
-    unsafe fn draw_ui(&self, ui: &UiFrame) -> Result<()> {
-        let surface: IDXGISurface = self.swapchain.GetBuffer(0).map_err(win)?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let rt = self.d2d.CreateDxgiSurfaceRenderTarget(&surface, &props).map_err(win)?;
+    /// Fetch (and cache) the Direct2D bitmap for a path's shell icon.
+    unsafe fn icon_bitmap(&mut self, path: &Path) -> Option<ID2D1Bitmap> {
+        if let Some(cached) = self.icon_cache.get(path) {
+            return cached.clone();
+        }
+        let rt = self.d2d_rt.clone()?;
+        let source = self.icon_source?;
+        let bitmap = source(path).and_then(|px| {
+            if px.len() != (ICON_PX * ICON_PX * 4) as usize {
+                return None;
+            }
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            rt.CreateBitmap(
+                D2D_SIZE_U { width: ICON_PX, height: ICON_PX },
+                Some(px.as_ptr() as *const std::ffi::c_void),
+                ICON_PX * 4,
+                &props,
+            )
+            .ok()
+        });
+        self.icon_cache.insert(path.to_path_buf(), bitmap.clone());
+        bitmap
+    }
+
+    unsafe fn draw_ui(&mut self, ui: &UiFrame) -> Result<()> {
+        let rt = self.d2d_rt.clone().ok_or(AetherError::Unavailable("no D2D target".into()))?;
         rt.BeginDraw();
         let white = rgba(0.95, 0.97, 1.0, 1.0);
         let muted = rgba(0.62, 0.68, 0.78, 1.0);
-        self.panel(&rt, rect(28.0, 24.0, 932.0, 94.0), rgba(0.055, 0.075, 0.11, 0.78), 22.0)?;
-        self.text(&rt, "\u{2315}", rect(52.0, 28.0, 88.0, 88.0), white, &self.title_format)?;
-        let prompt = if ui.query.is_empty() { "Search apps\u{2026}" } else { ui.query.as_str() };
-        self.text(
+        Self::panel(&rt, rect(28.0, 24.0, 932.0, 94.0), rgba(0.055, 0.075, 0.11, 0.78), 22.0)?;
+        Self::text(&rt, "\u{2315}", rect(52.0, 28.0, 88.0, 88.0), white, &self.title_format)?;
+        let prompt = if ui.query.is_empty() { ui.placeholder.as_str() } else { ui.query.as_str() };
+        Self::text(
             &rt,
             prompt,
             rect(94.0, 27.0, 890.0, 90.0),
@@ -441,36 +499,42 @@ impl Renderer {
             &self.title_format,
         )?;
         if ui.results.is_empty() {
-            self.text(&rt, "No matching applications", rect(42.0, 112.0, 640.0, 160.0), muted, &self.body_format)?;
+            Self::text(&rt, "No results", rect(42.0, 112.0, 640.0, 160.0), muted, &self.body_format)?;
         }
-        for (i, item) in ui.results.iter().take(6).enumerate() {
+        for (i, item) in ui.results.iter().take(7).enumerate() {
             let y = 112.0 + i as f32 * 58.0;
             if i == ui.selected {
-                self.panel(&rt, rect(28.0, y, 660.0, y + 50.0), rgba(0.22, 0.38, 0.72, 0.58), 14.0)?;
+                Self::panel(&rt, rect(28.0, y, 660.0, y + 50.0), rgba(0.22, 0.38, 0.72, 0.58), 14.0)?;
             }
-            self.panel(&rt, rect(42.0, y + 8.0, 76.0, y + 42.0), rgba(0.24, 0.50, 0.95, 0.9), 9.0)?;
-            let initial: String = item.title.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            self.text(&rt, &initial, rect(51.0, y + 8.0, 76.0, y + 42.0), white, &self.body_format)?;
-            self.text(&rt, &item.title, rect(90.0, y, 640.0, y + 30.0), white, &self.body_format)?;
-            self.text(&rt, &item.detail, rect(90.0, y + 23.0, 640.0, y + 48.0), muted, &self.small_format)?;
+            let tile = rect(42.0, y + 8.0, 76.0, y + 42.0);
+            let bitmap = match &item.icon {
+                Some(p) => self.icon_bitmap(p),
+                None => None,
+            };
+            match bitmap {
+                Some(b) => {
+                    let dest = rect(43.0, y + 9.0, 75.0, y + 41.0);
+                    rt.DrawBitmap(&b, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                }
+                None => {
+                    Self::panel(&rt, tile, rgba(0.24, 0.50, 0.95, 0.9), 9.0)?;
+                    Self::text(&rt, &item.glyph, rect(50.0, y + 8.0, 76.0, y + 42.0), white, &self.body_format)?;
+                }
+            }
+            Self::text(&rt, &item.title, rect(90.0, y, 640.0, y + 30.0), white, &self.body_format)?;
+            Self::text(&rt, &item.detail, rect(90.0, y + 23.0, 640.0, y + 48.0), muted, &self.small_format)?;
         }
         for (i, card) in ui.widgets.iter().take(3).enumerate() {
             let y = 112.0 + i as f32 * 142.0;
-            self.panel(&rt, rect(690.0, y, 932.0, y + 124.0), rgba(0.045, 0.065, 0.105, 0.76), 18.0)?;
-            self.text(&rt, &card.title, rect(710.0, y + 10.0, 910.0, y + 39.0), muted, &self.small_format)?;
-            self.text(&rt, &card.value, rect(710.0, y + 34.0, 910.0, y + 78.0), white, &self.title_format)?;
+            Self::panel(&rt, rect(690.0, y, 932.0, y + 124.0), rgba(0.045, 0.065, 0.105, 0.76), 18.0)?;
+            Self::text(&rt, &card.title, rect(710.0, y + 10.0, 910.0, y + 39.0), muted, &self.small_format)?;
+            Self::text(&rt, &card.value, rect(710.0, y + 34.0, 910.0, y + 78.0), white, &self.title_format)?;
             let track = rect(710.0, y + 91.0, 910.0, y + 99.0);
-            self.panel(&rt, track, rgba(0.15, 0.18, 0.24, 0.9), 4.0)?;
+            Self::panel(&rt, track, rgba(0.15, 0.18, 0.24, 0.9), 4.0)?;
             let f = card.fraction.clamp(0.0, 1.0);
-            self.panel(&rt, rect(710.0, y + 91.0, 710.0 + 200.0 * f, y + 99.0), rgba(0.30, 0.60, 1.0, 1.0), 4.0)?;
+            Self::panel(&rt, rect(710.0, y + 91.0, 710.0 + 200.0 * f, y + 99.0), rgba(0.30, 0.60, 1.0, 1.0), 4.0)?;
         }
-        self.text(
-            &rt,
-            "\u{2191}\u{2193} select    Enter launch    Esc close",
-            rect(42.0, 556.0, 660.0, 584.0),
-            muted,
-            &self.small_format,
-        )?;
+        Self::text(&rt, &ui.footer, rect(42.0, 556.0, 660.0, 584.0), muted, &self.small_format)?;
         rt.EndDraw(None, None).map_err(win)
     }
 
@@ -479,8 +543,12 @@ impl Renderer {
             return Ok(());
         }
         unsafe {
+            // Every reference to the back buffer must be released before ResizeBuffers.
+            self.icon_cache.clear();
+            self.d2d_rt = None;
             self.rtv = None;
             self.context.OMSetRenderTargets(None, None);
+            self.context.Flush();
             self.swapchain
                 .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
                 .map_err(win)?;
@@ -489,7 +557,7 @@ impl Renderer {
             let pair = Self::make_backdrop(&self.device, width, height)?;
             self.backdrop = pair.0;
             self.backdrop_srv = pair.1;
-            self.create_rtv()
+            self.create_targets()
         }
     }
 }

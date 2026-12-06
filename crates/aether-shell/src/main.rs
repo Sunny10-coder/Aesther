@@ -1,15 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Native interactive launcher shell. Alt+Space opens a DirectComposition window;
-//! WM_CHAR drives ranked search, arrows select, Enter launches the selected app.
+//! WM_CHAR drives ranked search across apps, files, calculator and commands;
+//! arrows select, Enter activates, Esc closes.
 
 use aether_core::tokens::{GlassParams, GlassPreset};
 use aether_core::AetherError;
+use aether_launcher::{LaunchResult, ProviderSet, ResultKind};
 use aether_renderer::{Renderer, UiFrame, UiResult, WidgetCard};
 use aether_widgets::Providers;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_BACK, VK_DOWN,
     VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP,
@@ -20,18 +26,21 @@ const HOTKEY_LAUNCHER: i32 = 1;
 const FRAME_TIMER: usize = 1;
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 600;
-const MAX_RESULTS: usize = 6;
+const MAX_RESULTS: usize = 7;
+const CF_UNICODETEXT: u32 = 13;
 
 struct ShellState {
     renderer: Renderer,
     params: GlassParams,
     started: Instant,
     last_capture: Instant,
-    apps: Vec<aether_launcher::AppEntry>,
+    providers: ProviderSet,
     query: String,
+    results: Vec<LaunchResult>,
     selected: usize,
     visible: bool,
-    providers: Providers,
+    widgets: Providers,
+    status: String,
 }
 
 fn win(e: windows::core::Error) -> AetherError {
@@ -78,21 +87,29 @@ unsafe fn run() -> aether_core::Result<()> {
     if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
         tracing::warn!("capture exclusion unavailable: {e}");
     }
-    let renderer = Renderer::new(hwnd, WIDTH, HEIGHT)?;
+    let mut renderer = Renderer::new(hwnd, WIDTH, HEIGHT)?;
+    renderer.set_icon_source(aether_launcher::extract_icon_bgra);
     let params = aether_glass::params_for(GlassPreset::LiquidGlass);
-    let apps = aether_launcher::discover_apps();
-    tracing::info!("launcher indexed {} applications", apps.len());
-    let state = Box::new(ShellState {
+    let providers = ProviderSet::new();
+    tracing::info!(
+        "launcher indexed {} applications and {} user files",
+        providers.app_count(),
+        providers.file_count()
+    );
+    let mut state = Box::new(ShellState {
         renderer,
         params,
         started: Instant::now(),
         last_capture: Instant::now(),
-        apps,
+        providers,
         query: String::new(),
+        results: Vec::new(),
         selected: 0,
         visible: false,
-        providers: Providers::new(),
+        widgets: Providers::new(),
+        status: String::new(),
     });
+    refresh_results(&mut state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
     if let Err(e) = RegisterHotKey(hwnd, HOTKEY_LAUNCHER, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32) {
         tracing::warn!("Alt+Space unavailable (in use by another application): {e}");
@@ -110,20 +127,41 @@ unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut ShellState> {
     (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShellState).as_mut()
 }
 
-fn result_count(s: &ShellState) -> usize {
-    aether_launcher::fuzzy_rank(&s.query, &s.apps).len().min(MAX_RESULTS)
+fn refresh_results(s: &mut ShellState) {
+    s.results = s.providers.query(&s.query, MAX_RESULTS);
+    if s.selected >= s.results.len() {
+        s.selected = 0;
+    }
+}
+
+fn glyph_for(r: &LaunchResult) -> String {
+    match &r.kind {
+        ResultKind::Calculator(_) => "=".into(),
+        ResultKind::Command(_) => ">".into(),
+        _ => r.title.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default(),
+    }
 }
 
 fn frame(s: &mut ShellState) -> UiFrame {
-    let ranked = aether_launcher::fuzzy_rank(&s.query, &s.apps);
-    let results = ranked
+    let results = s
+        .results
         .iter()
-        .take(MAX_RESULTS)
-        .map(|a| UiResult { title: a.name.clone(), detail: a.target.to_string_lossy().into_owned() })
+        .map(|r| UiResult {
+            title: r.title.clone(),
+            detail: r.detail.clone(),
+            icon: r.icon_path().map(|p| p.to_path_buf()),
+            glyph: glyph_for(r),
+        })
         .collect();
-    let cards = s.providers.core_cards();
+    let cards = s.widgets.core_cards();
+    let footer = if s.status.is_empty() {
+        "\u{2191}\u{2193} select    Enter open    > command    Esc close".to_string()
+    } else {
+        s.status.clone()
+    };
     UiFrame {
         query: s.query.clone(),
+        placeholder: "Search apps, files, or type 2+2\u{2026}".into(),
         results,
         selected: s.selected,
         widgets: vec![
@@ -131,6 +169,7 @@ fn frame(s: &mut ShellState) -> UiFrame {
             WidgetCard { title: "MEMORY".into(), value: cards[1].0.clone(), fraction: cards[1].1 },
             WidgetCard { title: "LOCAL TIME".into(), value: cards[2].0.clone(), fraction: cards[2].1 },
         ],
+        footer,
     }
 }
 
@@ -138,15 +177,43 @@ unsafe fn hide(hwnd: HWND, s: &mut ShellState) {
     s.visible = false;
     s.query.clear();
     s.selected = 0;
+    s.status.clear();
+    refresh_results(s);
     let _ = ShowWindow(hwnd, SW_HIDE);
 }
 
-unsafe fn launch_selected(hwnd: HWND, s: &mut ShellState) {
-    let target = aether_launcher::fuzzy_rank(&s.query, &s.apps).get(s.selected).map(|a| (*a).clone());
-    if let Some(app) = target {
-        match aether_launcher::launch(&app) {
-            Ok(()) => hide(hwnd, s),
-            Err(e) => tracing::error!("launch failed for {}: {e}", app.name),
+/// Place UTF-16 text on the Windows clipboard. Ownership of the global block
+/// transfers to the clipboard on success.
+unsafe fn copy_to_clipboard(hwnd: HWND, text: &str) -> aether_core::Result<()> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    OpenClipboard(hwnd).map_err(win)?;
+    let result = (|| {
+        EmptyClipboard().map_err(win)?;
+        let mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).map_err(win)?;
+        let dst = GlobalLock(mem);
+        if dst.is_null() {
+            return Err(AetherError::Unavailable("GlobalLock failed".into()));
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst as *mut u16, wide.len());
+        let _ = GlobalUnlock(mem);
+        SetClipboardData(CF_UNICODETEXT, HANDLE(mem.0)).map_err(win)?;
+        Ok(())
+    })();
+    let _ = CloseClipboard();
+    result
+}
+
+unsafe fn activate_selected(hwnd: HWND, s: &mut ShellState) {
+    let Some(r) = s.results.get(s.selected).cloned() else { return };
+    let outcome = match &r.kind {
+        ResultKind::Calculator(answer) => copy_to_clipboard(hwnd, answer),
+        _ => s.providers.activate(&r),
+    };
+    match outcome {
+        Ok(()) => hide(hwnd, s),
+        Err(e) => {
+            tracing::error!("activate failed for {}: {e}", r.title);
+            s.status = format!("Could not open {}: {e}", r.title);
         }
     }
 }
@@ -160,7 +227,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         hide(hwnd, s);
                     } else {
                         s.visible = true;
-                        // Capture before showing so the backdrop never contains AETHER.
                         if let Err(e) = s.renderer.capture_backdrop() {
                             tracing::warn!("capture: {e}");
                         }
@@ -173,7 +239,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_ACTIVATE => {
-                // Clicking elsewhere dismisses the launcher, like Raycast/Spotlight.
                 if (wp.0 & 0xffff) == 0 {
                     if let Some(s) = state_mut(hwnd) {
                         if s.visible {
@@ -189,6 +254,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         if !c.is_control() {
                             s.query.push(c);
                             s.selected = 0;
+                            s.status.clear();
+                            refresh_results(s);
                         }
                     }
                 }
@@ -200,15 +267,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if key == VK_BACK.0 {
                         s.query.pop();
                         s.selected = 0;
+                        s.status.clear();
+                        refresh_results(s);
                     } else if key == VK_DOWN.0 {
-                        let n = result_count(s);
-                        if n > 0 {
-                            s.selected = (s.selected + 1).min(n - 1);
+                        if !s.results.is_empty() {
+                            s.selected = (s.selected + 1).min(s.results.len() - 1);
                         }
                     } else if key == VK_UP.0 {
                         s.selected = s.selected.saturating_sub(1);
                     } else if key == VK_RETURN.0 {
-                        launch_selected(hwnd, s);
+                        activate_selected(hwnd, s);
                     } else if key == VK_ESCAPE.0 {
                         hide(hwnd, s);
                     }
