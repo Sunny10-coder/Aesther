@@ -16,17 +16,22 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
           components: rustfmt, clippy
+
       - name: Normalize Rust formatting
         run: cargo fmt --all
+
       - name: Test
         run: cargo test --workspace --target x86_64-pc-windows-msvc
+
       - name: Build release
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+
       - name: Measure and checksum
         shell: pwsh
         run: |
@@ -34,16 +39,28 @@ jobs:
           $bytes = (Get-Item $exe).Length
           "AETHER.exe bytes=$bytes MB=$([Math]::Round($bytes / 1MB, 3))" | Tee-Object -FilePath target/performance.txt
           (Get-FileHash $exe -Algorithm SHA256).Hash + '  AETHER.exe' | Set-Content target/SHA256SUMS.txt
+
+      # WiX v7 requires accepting the Open Source Maintenance Fee EULA, which a
+      # CI runner cannot do non-interactively. v4 is the last freely usable line.
       - name: Install WiX 4
         shell: pwsh
-        run: dotnet tool install --global wix
+        run: dotnet tool install --global wix --version 4.0.5
+
       - name: Build MSI
         shell: pwsh
-        run: wix build packaging/wix/aether.wxs -o target/AETHER.msi
+        run: |
+          wix build packaging/wix/aether.wxs -o target/AETHER.msi
+          if (Test-Path target/AETHER.msi) {
+            (Get-FileHash target/AETHER.msi -Algorithm SHA256).Hash + '  AETHER.msi' |
+              Add-Content target/SHA256SUMS.txt
+          }
+
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: AETHER-Windows-x64
+          if-no-files-found: warn
           path: |
             target/x86_64-pc-windows-msvc/release/AETHER.exe
             target/AETHER.msi
