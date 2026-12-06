@@ -13,6 +13,7 @@ aether-core = { path = "../aether-core" }
 aether-renderer = { path = "../aether-renderer" }
 aether-glass = { path = "../aether-glass" }
 aether-launcher = { path = "../aether-launcher" }
+aether-widgets = { path = "../aether-widgets" }
 aether-watchdog = { path = "../aether-watchdog" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -24,5 +25,5 @@ features = [
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
   "Win32_UI_Input_KeyboardAndMouse",
-  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_WindowsAndMessaging"
 ]

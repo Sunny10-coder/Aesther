@@ -1,8 +1,10 @@
 [package]
-name="aether-widgets"
-version.workspace=true
-edition.workspace=true
-license.workspace=true
+name = "aether-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
 [dependencies]
-sysinfo.workspace=true
-serde.workspace=true
+sysinfo.workspace = true
+serde.workspace = true
+windows = { workspace = true, features = ["Win32_System_SystemInformation"] }
