@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Native interactive launcher shell. Alt+Space opens a DirectComposition window;
 //! WM_CHAR drives ranked search across apps, files, calculator and commands;
-//! arrows select, Enter activates, Esc closes.
+//! arrows select, Enter activates, Esc closes, Ctrl+Left/Right switch presets.
 
-use aether_core::tokens::{GlassParams, GlassPreset};
+use aether_core::tokens::{GlassParams, GlassPreset, Spring};
 use aether_core::AetherError;
 use aether_launcher::{LaunchResult, ProviderSet, ResultKind};
 use aether_renderer::{Renderer, UiFrame, UiResult, WidgetCard};
@@ -17,8 +17,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_BACK, VK_DOWN,
-    VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP,
+    GetKeyState, RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_BACK,
+    VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -28,19 +28,28 @@ const WIDTH: u32 = 960;
 const HEIGHT: u32 = 600;
 const MAX_RESULTS: usize = 7;
 const CF_UNICODETEXT: u32 = 13;
+/// Spring angular frequency for reveal/dismiss (rad/s). 22 settles in ~250 ms.
+const REVEAL_OMEGA: f32 = 22.0;
 
 struct ShellState {
     renderer: Renderer,
+    preset: GlassPreset,
     params: GlassParams,
+    reveal: Spring,
     started: Instant,
+    last_frame: Instant,
     last_capture: Instant,
     providers: ProviderSet,
     query: String,
     results: Vec<LaunchResult>,
     selected: usize,
+    /// Window is shown and accepting input (may still be animating in).
     visible: bool,
+    /// Dismiss animation is running; window hides when the spring settles.
+    dismissing: bool,
     widgets: Providers,
     status: String,
+    status_until: Option<Instant>,
 }
 
 fn win(e: windows::core::Error) -> AetherError {
@@ -89,32 +98,39 @@ unsafe fn run() -> aether_core::Result<()> {
     }
     let mut renderer = Renderer::new(hwnd, WIDTH, HEIGHT)?;
     renderer.set_icon_source(aether_launcher::extract_icon_bgra);
-    let params = aether_glass::params_for(GlassPreset::LiquidGlass);
+    let preset = GlassPreset::LiquidGlass;
+    let params = aether_glass::params_for(preset);
     let providers = ProviderSet::new();
     tracing::info!(
         "launcher indexed {} applications and {} user files",
         providers.app_count(),
         providers.file_count()
     );
+    let now = Instant::now();
     let mut state = Box::new(ShellState {
         renderer,
+        preset,
         params,
-        started: Instant::now(),
-        last_capture: Instant::now(),
+        reveal: Spring::new(0.0, REVEAL_OMEGA),
+        started: now,
+        last_frame: now,
+        last_capture: now,
         providers,
         query: String::new(),
         results: Vec::new(),
         selected: 0,
         visible: false,
+        dismissing: false,
         widgets: Providers::new(),
         status: String::new(),
+        status_until: None,
     });
     refresh_results(&mut state);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
     if let Err(e) = RegisterHotKey(hwnd, HOTKEY_LAUNCHER, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32) {
         tracing::warn!("Alt+Space unavailable (in use by another application): {e}");
     }
-    SetTimer(hwnd, FRAME_TIMER, 16, None);
+    SetTimer(hwnd, FRAME_TIMER, 8, None);
     let mut m = MSG::default();
     while GetMessageW(&mut m, HWND::default(), 0, 0).as_bool() {
         let _ = TranslateMessage(&m);
@@ -142,7 +158,16 @@ fn glyph_for(r: &LaunchResult) -> String {
     }
 }
 
+fn set_status(s: &mut ShellState, text: String, ttl: Duration) {
+    s.status = text;
+    s.status_until = Some(Instant::now() + ttl);
+}
+
 fn frame(s: &mut ShellState) -> UiFrame {
+    if s.status_until.is_some_and(|t| Instant::now() > t) {
+        s.status.clear();
+        s.status_until = None;
+    }
     let results = s
         .results
         .iter()
@@ -155,7 +180,10 @@ fn frame(s: &mut ShellState) -> UiFrame {
         .collect();
     let cards = s.widgets.core_cards();
     let footer = if s.status.is_empty() {
-        "\u{2191}\u{2193} select    Enter open    > command    Esc close".to_string()
+        format!(
+            "\u{2191}\u{2193} select    Enter open    > command    Ctrl+\u{2190}\u{2192} material ({})    Esc close",
+            s.preset.name()
+        )
     } else {
         s.status.clone()
     };
@@ -173,13 +201,44 @@ fn frame(s: &mut ShellState) -> UiFrame {
     }
 }
 
-unsafe fn hide(hwnd: HWND, s: &mut ShellState) {
+unsafe fn show(hwnd: HWND, s: &mut ShellState) {
+    s.visible = true;
+    s.dismissing = false;
+    s.reveal.target = 1.0;
+    if let Err(e) = s.renderer.capture_backdrop() {
+        tracing::warn!("capture: {e}");
+    }
+    s.last_capture = Instant::now();
+    s.last_frame = Instant::now();
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+}
+
+/// Start the dismiss spring; the window is hidden once it settles.
+fn dismiss(s: &mut ShellState) {
     s.visible = false;
+    s.dismissing = true;
+    s.reveal.target = 0.0;
+}
+
+unsafe fn finish_dismiss(hwnd: HWND, s: &mut ShellState) {
+    s.dismissing = false;
     s.query.clear();
     s.selected = 0;
     s.status.clear();
+    s.status_until = None;
     refresh_results(s);
     let _ = ShowWindow(hwnd, SW_HIDE);
+}
+
+fn apply_preset(s: &mut ShellState, preset: GlassPreset) {
+    s.preset = preset;
+    let mut p = aether_glass::params_for(preset);
+    p.time = s.params.time;
+    p.reveal = s.params.reveal;
+    s.params = p;
+    set_status(s, format!("Material: {}", preset.name()), Duration::from_secs(2));
 }
 
 /// Place UTF-16 text on the Windows clipboard. Ownership of the global block
@@ -210,12 +269,16 @@ unsafe fn activate_selected(hwnd: HWND, s: &mut ShellState) {
         _ => s.providers.activate(&r),
     };
     match outcome {
-        Ok(()) => hide(hwnd, s),
+        Ok(()) => dismiss(s),
         Err(e) => {
             tracing::error!("activate failed for {}: {e}", r.title);
-            s.status = format!("Could not open {}: {e}", r.title);
+            set_status(s, format!("Could not open {}: {e}", r.title), Duration::from_secs(4));
         }
     }
+}
+
+unsafe fn ctrl_down() -> bool {
+    (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -224,16 +287,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_HOTKEY if wp.0 as i32 == HOTKEY_LAUNCHER => {
                 if let Some(s) = state_mut(hwnd) {
                     if s.visible {
-                        hide(hwnd, s);
+                        dismiss(s);
                     } else {
-                        s.visible = true;
-                        if let Err(e) = s.renderer.capture_backdrop() {
-                            tracing::warn!("capture: {e}");
-                        }
-                        s.last_capture = Instant::now();
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(hwnd);
+                        show(hwnd, s);
                     }
                 }
                 LRESULT(0)
@@ -242,7 +298,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if (wp.0 & 0xffff) == 0 {
                     if let Some(s) = state_mut(hwnd) {
                         if s.visible {
-                            hide(hwnd, s);
+                            dismiss(s);
                         }
                     }
                 }
@@ -250,6 +306,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_CHAR => {
                 if let Some(s) = state_mut(hwnd) {
+                    if !s.visible {
+                        return LRESULT(0);
+                    }
                     if let Some(c) = char::from_u32(wp.0 as u32) {
                         if !c.is_control() {
                             s.query.push(c);
@@ -263,6 +322,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_KEYDOWN => {
                 if let Some(s) = state_mut(hwnd) {
+                    if !s.visible {
+                        return LRESULT(0);
+                    }
                     let key = wp.0 as u16;
                     if key == VK_BACK.0 {
                         s.query.pop();
@@ -275,22 +337,34 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     } else if key == VK_UP.0 {
                         s.selected = s.selected.saturating_sub(1);
+                    } else if key == VK_RIGHT.0 && ctrl_down() {
+                        apply_preset(s, s.preset.next());
+                    } else if key == VK_LEFT.0 && ctrl_down() {
+                        apply_preset(s, s.preset.previous());
                     } else if key == VK_RETURN.0 {
                         activate_selected(hwnd, s);
                     } else if key == VK_ESCAPE.0 {
-                        hide(hwnd, s);
+                        dismiss(s);
                     }
                 }
                 LRESULT(0)
             }
             WM_TIMER => {
                 if let Some(s) = state_mut(hwnd) {
-                    if s.visible {
-                        if s.last_capture.elapsed() > Duration::from_millis(250) {
+                    if s.visible || s.dismissing {
+                        let now = Instant::now();
+                        let dt = now.duration_since(s.last_frame).as_secs_f32();
+                        s.last_frame = now;
+                        s.params.reveal = s.reveal.step(dt);
+                        if s.dismissing && s.reveal.settled() {
+                            finish_dismiss(hwnd, s);
+                            return LRESULT(0);
+                        }
+                        if s.visible && s.last_capture.elapsed() > Duration::from_millis(250) {
                             if let Err(e) = s.renderer.capture_backdrop() {
                                 tracing::warn!("capture: {e}");
                             }
-                            s.last_capture = Instant::now();
+                            s.last_capture = now;
                         }
                         s.params.time = s.started.elapsed().as_secs_f32();
                         let ui = frame(s);
