@@ -11,6 +11,7 @@ tracing.workspace = true
 [dependencies.windows]
 workspace = true
 features = [
+  "Foundation_Numerics",
   "Win32_Foundation",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
