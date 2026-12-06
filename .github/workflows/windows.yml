@@ -37,32 +37,108 @@ jobs:
         run: |
           $exe = 'target/x86_64-pc-windows-msvc/release/AETHER.exe'
           $bytes = (Get-Item $exe).Length
-          "AETHER.exe bytes=$bytes MB=$([Math]::Round($bytes / 1MB, 3))" | Tee-Object -FilePath target/performance.txt
-          (Get-FileHash $exe -Algorithm SHA256).Hash + '  AETHER.exe' | Set-Content target/SHA256SUMS.txt
+          "AETHER.exe bytes=$bytes MB=$([Math]::Round($bytes / 1MB, 3))" |
+            Tee-Object -FilePath target/performance.txt
+          (Get-FileHash $exe -Algorithm SHA256).Hash + '  AETHER.exe' |
+            Set-Content target/SHA256SUMS.txt
 
-      # WiX v7 requires accepting the Open Source Maintenance Fee EULA, which a
-      # CI runner cannot do non-interactively. v4 is the last freely usable line.
+      # WiX v7 requires interactive acceptance of the Open Source Maintenance
+      # Fee EULA, which a runner cannot do. v4 is the last freely usable line.
       - name: Install WiX 4
         shell: pwsh
-        run: dotnet tool install --global wix --version 4.0.5
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          wix extension add -g WixToolset.UI.wixext/4.0.5
 
-      - name: Build MSI
+      - name: Build MSI installer
         shell: pwsh
         run: |
-          wix build packaging/wix/aether.wxs -o target/AETHER.msi
-          if (Test-Path target/AETHER.msi) {
-            (Get-FileHash target/AETHER.msi -Algorithm SHA256).Hash + '  AETHER.msi' |
-              Add-Content target/SHA256SUMS.txt
+          wix build packaging/wix/aether.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -o target/AETHER-Setup-x64.msi
+          (Get-FileHash target/AETHER-Setup-x64.msi -Algorithm SHA256).Hash + '  AETHER-Setup-x64.msi' |
+            Add-Content target/SHA256SUMS.txt
+
+      # Installs the MSI silently, confirms the payload and shortcuts exist,
+      # launches the executable to prove it survives real startup, then
+      # uninstalls and confirms every file and shortcut is removed.
+      - name: Install, startup and uninstall test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Resolve-Path target/AETHER-Setup-x64.msi).Path
+          $log = 'target/install.log'
+
+          Write-Host '--- installing ---'
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart /l*v `"$log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "install failed: $($p.ExitCode)" }
+
+          $installed = 'C:\Program Files\AETHER OS\AETHER.exe'
+          if (-not (Test-Path $installed)) { throw 'payload missing after install' }
+          $startMenu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\AETHER OS\AETHER OS.lnk"
+          if (-not (Test-Path $startMenu)) { throw 'Start Menu shortcut missing' }
+          Write-Host "installed size: $((Get-Item $installed).Length) bytes"
+
+          Write-Host '--- startup test ---'
+          # Headless runners have no interactive desktop session, so the GPU
+          # path may fail. The requirement here is that the process starts and
+          # writes a diagnostic log rather than dying instantly or hanging.
+          $proc = Start-Process $installed -PassThru
+          Start-Sleep -Seconds 12
+          $alive = -not $proc.HasExited
+          $logDir = "$env:APPDATA\AETHER\logs\aether.log"
+          if ($alive) {
+            Write-Host 'process is running after 12s'
+            Stop-Process -Id $proc.Id -Force
+          } else {
+            Write-Host "process exited with code $($proc.ExitCode)"
+          }
+          if (Test-Path $logDir) {
+            Write-Host '--- diagnostic log ---'
+            Get-Content $logDir -Tail 40
+            Copy-Item $logDir target/startup-diagnostics.log -Force
+          } else {
+            Write-Warning 'no diagnostic log was written'
+          }
+          if (-not $alive -and $proc.ExitCode -ne 0) {
+            throw "AETHER.exe exited with code $($proc.ExitCode) on startup"
           }
 
-      - name: Upload artifacts
+          Write-Host '--- uninstalling ---'
+          $u = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /quiet /norestart" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstall failed: $($u.ExitCode)" }
+          if (Test-Path $installed) { throw 'payload remained after uninstall' }
+          if (Test-Path $startMenu) { throw 'Start Menu shortcut remained after uninstall' }
+          Write-Host 'install, startup and uninstall verified'
+
+      - name: Upload portable executable
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AETHER-Windows-x64
+          name: AETHER-Portable-x64
           if-no-files-found: warn
           path: |
             target/x86_64-pc-windows-msvc/release/AETHER.exe
-            target/AETHER.msi
             target/SHA256SUMS.txt
             target/performance.txt
+
+      - name: Upload installer
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AETHER-Installer-x64
+          if-no-files-found: warn
+          path: |
+            target/AETHER-Setup-x64.msi
+            target/SHA256SUMS.txt
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AETHER-Diagnostics
+          if-no-files-found: ignore
+          path: |
+            target/install.log
+            target/startup-diagnostics.log

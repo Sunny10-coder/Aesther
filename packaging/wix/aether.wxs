@@ -1,1 +1,98 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"><Package Name="AETHER OS" Manufacturer="AETHER OS" Version="0.1.0.0" UpgradeCode="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0001" Scope="perUser"><MajorUpgrade DowngradeErrorMessage="A newer AETHER OS version is installed."/><MediaTemplate EmbedCab="yes"/><StandardDirectory Id="LocalAppDataFolder"><Directory Id="INSTALLFOLDER" Name="AETHER"><Component Id="MainExe" Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0002"><File Id="AetherExe" Source="target/x86_64-pc-windows-msvc/release/AETHER.exe" KeyPath="yes"/></Component></Directory></StandardDirectory><Feature Id="Main" Title="AETHER OS" Level="1"><ComponentRef Id="MainExe"/></Feature></Package></Wix>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <!-- Per-machine x64 package. UpgradeCode is permanent: never change it, or
+       future versions will install alongside instead of upgrading. -->
+  <Package
+      Name="AETHER OS"
+      Manufacturer="AETHER OS"
+      Version="0.2.0.0"
+      UpgradeCode="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0001"
+      Scope="perMachine"
+      InstallerVersion="500"
+      Compressed="yes">
+
+    <SummaryInformation Description="AETHER OS native Liquid Glass desktop suite" />
+
+    <!-- Remove older versions before installing, and block downgrades. -->
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        Schedule="afterInstallInitialize"
+        DowngradeErrorMessage="A newer version of AETHER OS is already installed. Uninstall it before continuing." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Launch
+        Condition="VersionNT64"
+        Message="AETHER OS requires 64-bit Windows 10 or Windows 11." />
+
+    <Property Id="ARPPRODUCTICON" Value="AetherIcon" />
+    <Property Id="ARPNOREPAIR" Value="0" />
+    <Property Id="INSTALLDESKTOPSHORTCUT" Value="1" />
+    <Icon Id="AetherIcon" SourceFile="target/x86_64-pc-windows-msvc/release/AETHER.exe" />
+
+    <!-- Installation wizard with a directory chooser. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="packaging/wix/license.rtf" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="AETHER OS">
+        <Component Id="MainExecutable"
+                   Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0002"
+                   Bitness="always64">
+          <File Id="AetherExe"
+                Name="AETHER.exe"
+                Source="target/x86_64-pc-windows-msvc/release/AETHER.exe"
+                KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationMenuFolder" Name="AETHER OS">
+        <Component Id="StartMenuShortcut"
+                   Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0003"
+                   Bitness="always64">
+          <Shortcut Id="StartMenuAether"
+                    Name="AETHER OS"
+                    Description="Native Liquid Glass desktop suite"
+                    Target="[INSTALLFOLDER]AETHER.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveApplicationMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\AETHER OS"
+                         Name="StartMenuShortcut"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut"
+                 Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0004"
+                 Bitness="always64"
+                 Condition="INSTALLDESKTOPSHORTCUT">
+        <Shortcut Id="DesktopAether"
+                  Name="AETHER OS"
+                  Description="Native Liquid Glass desktop suite"
+                  Target="[INSTALLFOLDER]AETHER.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\AETHER OS"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="AETHER OS" Description="Launcher, glass renderer and widgets." Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+  </Package>
+</Wix>
