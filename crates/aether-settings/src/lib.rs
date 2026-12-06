@@ -1,0 +1,1 @@
+use aether_core::{config::Config,AetherError,Result};pub fn export(config:&Config)->Result<String>{serde_json::to_string_pretty(config).map_err(|e|AetherError::Config(e.to_string()))}pub fn import(data:&str)->Result<Config>{serde_json::from_str(data).map_err(|e|AetherError::Config(e.to_string()))}
