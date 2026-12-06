@@ -4,17 +4,17 @@
 //! Startup behaviour:
 //! - Manual start (Start Menu, desktop, double-click): the launcher window is
 //!   shown immediately, so the app never appears to start invisibly.
-//! - First run additionally shows a welcome dialog explaining the shortcut
-//!   and tray icon.
-//! - `--background`: start hidden in the tray (for sign-in autostart).
-//! - `--smoke-test`: initialise every subsystem, log the result and exit with
-//!   code 0 (success) or 2 (initialisation failure). No dialogs. Used by CI.
+//! - First run additionally shows a welcome dialog naming the shortcut and tray.
+//! - `--background`: start hidden in the tray, for sign-in autostart.
+//! - `--smoke-test`: initialise every subsystem, render and present one frame,
+//!   log each milestone and exit 0 (or 2 on failure). No dialogs. Used by CI.
 //! - A second instance does not start; it asks the running one to show itself.
 //!
-//! Failures in optional pieces (tray icon, global hotkey, desktop capture)
-//! are logged and reported in the UI but never prevent startup.
+//! Failures in optional pieces (tray icon, global shortcut, desktop capture)
+//! are logged and surfaced in the UI but never block startup.
 
 mod diagnostics;
+mod startup;
 
 use aether_core::config::Config;
 use aether_core::tokens::{GlassParams, GlassPreset, Spring};
@@ -22,6 +22,7 @@ use aether_core::AetherError;
 use aether_launcher::{LaunchResult, ProviderSet, ResultKind};
 use aether_renderer::{Renderer, UiFrame, UiResult, WidgetCard};
 use aether_widgets::Providers;
+use startup::StartMode;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -80,13 +81,6 @@ struct ShellState {
     tray: Option<NOTIFYICONDATAW>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StartMode {
-    Interactive,
-    Background,
-    SmokeTest,
-}
-
 fn win(e: windows::core::Error) -> AetherError {
     AetherError::Windows(e.code().0 as u32)
 }
@@ -95,20 +89,9 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn start_mode() -> StartMode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--smoke-test") {
-        StartMode::SmokeTest
-    } else if args.iter().any(|a| a == "--background") {
-        StartMode::Background
-    } else {
-        StartMode::Interactive
-    }
-}
-
 fn main() {
     let log = diagnostics::initialize();
-    let mode = start_mode();
+    let mode = startup::parse_args(std::env::args().skip(1));
     if let Some(p) = &log {
         tracing::info!("diagnostic log: {}", p.display());
     }
@@ -160,7 +143,9 @@ unsafe fn add_tray(hwnd: HWND) -> aether_core::Result<NOTIFYICONDATAW> {
     if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
         Ok(data)
     } else {
-        Err(AetherError::Unavailable("notification area icon could not be added".into()))
+        Err(AetherError::Unavailable(
+            "notification area icon could not be added".into(),
+        ))
     }
 }
 
@@ -191,7 +176,7 @@ fn open_folder(path: &std::path::Path) {
 unsafe fn show_settings(hwnd: HWND, s: &ShellState) {
     let dir = Config::directory();
     let text = wide(&format!(
-        "AETHER {}\n\nActive launcher shortcut: {}\nFallback shortcut setting: {}\nGlass material: {}\nRenderer: {:?}\n\nSettings file:\n{}\n\nThe full graphical settings app is not built yet. Edit config.toml and restart AETHER. Select OK to open the settings folder.",
+        "AETHER {}\n\nLauncher shortcut: {}\nFallback setting: {}\nGlass material: {}\nRenderer: {:?}\n\nSettings file:\n{}\n\nThe graphical settings application is not built yet. Edit config.toml and restart AETHER. Select OK to open the settings folder.",
         aether_core::VERSION,
         s.hotkey_name,
         s.config.fallback_hotkey,
@@ -199,7 +184,12 @@ unsafe fn show_settings(hwnd: HWND, s: &ShellState) {
         s.renderer.adapter_kind(),
         dir.join("config.toml").display()
     ));
-    let r = MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("AETHER Settings"), MB_OKCANCEL | MB_ICONINFORMATION);
+    let r = MessageBoxW(
+        hwnd,
+        PCWSTR(text.as_ptr()),
+        w!("AETHER Settings"),
+        MB_OKCANCEL | MB_ICONINFORMATION,
+    );
     if r == IDOK {
         let _ = s.config.save();
         open_folder(&dir);
@@ -227,8 +217,8 @@ fn parse_hotkey(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     key.map(|k| (mods, k))
 }
 
-/// Register Alt+Space, then the configured fallback, then fixed safe
-/// alternatives. Returns the shortcut actually registered, or None.
+/// Try Alt+Space, the configured fallback, then fixed safe alternatives.
+/// Returns the shortcut actually registered, or None if all were refused.
 unsafe fn register_launcher_hotkey(hwnd: HWND, config: &mut Config) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
     if config.hotkey_alt_space {
@@ -286,11 +276,10 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
         return Err(win(windows::core::Error::from_win32()));
     }
 
-    // Centre on the primary monitor.
-    let sw = GetSystemMetrics(SM_CXSCREEN).max(WIDTH as i32);
-    let sh = GetSystemMetrics(SM_CYSCREEN).max(HEIGHT as i32);
-    let x = (sw - WIDTH as i32) / 2;
-    let y = (sh - HEIGHT as i32) / 3;
+    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(WIDTH as i32);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(HEIGHT as i32);
+    let x = (screen_w - WIDTH as i32) / 2;
+    let y = (screen_h - HEIGHT as i32) / 3;
 
     let hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -332,8 +321,11 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
 
     let mut config = Config::load();
     let first_run = config.show_welcome;
-    let hotkey = register_launcher_hotkey(hwnd, &mut config);
-    let hotkey_name = hotkey.clone().unwrap_or_else(|| "none (use tray icon)".into());
+    let registered = register_launcher_hotkey(hwnd, &mut config);
+    let hotkey_name = registered
+        .clone()
+        .unwrap_or_else(|| "none (use the tray icon)".to_string());
+    let notice = startup::shortcut_notice(registered.as_deref());
 
     let tray = match add_tray(hwnd) {
         Ok(t) => Some(t),
@@ -371,9 +363,12 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
         tray,
     });
     refresh_results(&mut state);
+    if let Some(message) = notice {
+        set_status(&mut state, message, Duration::from_secs(10));
+    }
 
-    // Render one complete frame before reporting readiness, so the smoke
-    // test exercises the glass pass, Direct2D text and Present.
+    // Render one complete frame before reporting readiness, so the smoke test
+    // exercises the glass pass, Direct2D text and Present.
     let ui = frame(&mut state);
     state.params.reveal = 1.0;
     let first_frame = state.renderer.render(state.params, &ui);
@@ -383,29 +378,11 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
         Err(e) => tracing::error!("first frame failed: {e}"),
     }
 
-    if hotkey.is_none() {
-        set_status(
-            &mut state,
-            "No launcher shortcut could be registered. Use the tray icon or set fallback_hotkey in config.toml.".into(),
-            Duration::from_secs(10),
-        );
-    } else if state.hotkey_name != "Alt+Space" {
-        set_status(
-            &mut state,
-            format!("Alt+Space is used by another app. Launcher shortcut: {}", state.hotkey_name),
-            Duration::from_secs(8),
-        );
-    }
-
     tracing::info!(
         "launcher ready: shortcut={}, tray={}, mode={}",
         state.hotkey_name,
         state.tray.is_some(),
-        match mode {
-            StartMode::Interactive => "interactive",
-            StartMode::Background => "background",
-            StartMode::SmokeTest => "smoke-test",
-        }
+        mode.label()
     );
 
     if mode == StartMode::SmokeTest {
@@ -420,7 +397,7 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
 
     let welcome_text = if first_run {
         Some(wide(&format!(
-            "Welcome to AETHER OS.\n\nOpen the launcher at any time with {}.\nType to search apps and files, use the arrow keys to select, Enter to open and Esc to close. Type 2+2 for the calculator or >program to run a command.\n\nAETHER keeps running in the notification area. Right-click its tray icon for Open Launcher, Settings, logs and Exit.",
+            "Welcome to AETHER OS.\n\nOpen the launcher at any time with {}.\nType to search applications and files, arrow keys to select, Enter to open, Esc to close. Type 2+2 for the calculator, or >program to run a command.\n\nAETHER keeps running in the notification area. Right-click its tray icon for Open Launcher, Settings, diagnostic logs and Exit.",
             state.hotkey_name
         )))
     } else {
@@ -434,8 +411,8 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
     SetTimer(hwnd, FRAME_TIMER, 8, None);
 
-    // The welcome dialog is shown before the launcher, so it cannot steal
-    // focus from the launcher and trigger an immediate dismiss.
+    // The welcome dialog is shown before the launcher so it cannot steal focus
+    // from the launcher window and trigger an immediate dismiss.
     if let Some(text) = welcome_text {
         let _ = MessageBoxW(
             HWND::default(),
@@ -450,10 +427,10 @@ unsafe fn run(mode: StartMode) -> aether_core::Result<()> {
         }
     }
 
-    let mut m = MSG::default();
-    while GetMessageW(&mut m, HWND::default(), 0, 0).as_bool() {
-        let _ = TranslateMessage(&m);
-        DispatchMessageW(&m);
+    let mut message = MSG::default();
+    while GetMessageW(&mut message, HWND::default(), 0, 0).as_bool() {
+        let _ = TranslateMessage(&message);
+        DispatchMessageW(&message);
     }
     Ok(())
 }
@@ -473,7 +450,12 @@ fn glyph_for(r: &LaunchResult) -> String {
     match &r.kind {
         ResultKind::Calculator(_) => "=".into(),
         ResultKind::Command(_) => ">".into(),
-        _ => r.title.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default(),
+        _ => r
+            .title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -509,7 +491,7 @@ fn frame(s: &mut ShellState) -> UiFrame {
     };
     UiFrame {
         query: s.query.clone(),
-        placeholder: "Search apps, files, or type 2+2\u{2026}".into(),
+        placeholder: "Search applications, files, or type 2+2\u{2026}".into(),
         results,
         selected: s.selected,
         widgets: vec![
@@ -591,7 +573,8 @@ unsafe fn activate_selected(hwnd: HWND, s: &mut ShellState) {
         }
         Err(e) => {
             tracing::error!("activate failed for {}: {e}", r.title);
-            set_status(s, format!("Could not open {}: {e}", r.title), Duration::from_secs(4));
+            let message = format!("Could not open {}: {e}", r.title);
+            set_status(s, message, Duration::from_secs(4));
         }
     }
 }
@@ -690,7 +673,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 } else if id == MENU_LOGS {
                     open_folder(&Config::log_directory());
                 } else if id == MENU_EXIT {
-                    tracing::info!("exit requested from tray");
+                    tracing::info!("exit requested from tray menu");
                     let _ = DestroyWindow(hwnd);
                 }
                 LRESULT(0)
@@ -776,6 +759,10 @@ mod tests {
         assert!(parse_hotkey("Alt+Space").is_some());
         assert!(parse_hotkey("Win+Alt+A").is_some());
         assert!(parse_hotkey("Ctrl+Alt+Space").is_some());
+    }
+
+    #[test]
+    fn rejects_unsupported_shortcuts() {
         assert!(parse_hotkey("ctrl + shift + k").is_none());
         assert!(parse_hotkey("A").is_none());
         assert!(parse_hotkey("").is_none());
