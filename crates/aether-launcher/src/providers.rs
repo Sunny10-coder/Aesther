@@ -1,99 +1,137 @@
-//! Launcher result providers. A single query is fanned out to every provider
-//! and the ranked union is returned. Apps rank first, then an exact calculator
-//! answer, then file matches, then shell commands.
+//! Launcher result providers. One query fans out to calculator, applications,
+//! user files and explicit commands. Apps rank first after an exact calculator
+//! answer; file matches follow; a leading '>' produces a command row.
 
-use crate::{discover_apps, fuzzy_rank, launch, AppEntry};
-use std::path::PathBuf;
+use crate::{discover_apps, fuzzy_rank, open_path, score, AppEntry};
+use std::path::{Path, PathBuf};
 
-/// What kind of thing a result row represents, so the shell can act correctly.
+/// What a result row represents, so the shell performs the correct action.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResultKind {
-    /// Launch a discovered application shortcut.
     App(PathBuf),
-    /// Open a file or folder via the shell.
     File(PathBuf),
-    /// A computed calculator answer; action copies it (handled by shell).
     Calculator(String),
-    /// Run a shell command through ShellExecute (explicit, user-typed).
     Command(String),
 }
 
 #[derive(Debug, Clone)]
-pub struct Result {
+pub struct LaunchResult {
     pub title: String,
     pub detail: String,
     pub kind: ResultKind,
 }
 
-/// Holds the discovered application list so it is scanned once, not per query.
+impl LaunchResult {
+    /// Path whose shell icon represents this row, if any.
+    pub fn icon_path(&self) -> Option<&Path> {
+        match &self.kind {
+            ResultKind::App(p) | ResultKind::File(p) => Some(p.as_path()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FileEntry {
+    name_lower: String,
+    name: String,
+    path: PathBuf,
+}
+
+/// Maximum user files kept in the in-memory index.
+const FILE_INDEX_LIMIT: usize = 20_000;
+/// Directory depth scanned below each user root.
+const FILE_INDEX_DEPTH: usize = 3;
+
 pub struct ProviderSet {
     apps: Vec<AppEntry>,
+    files: Vec<FileEntry>,
 }
 
 impl ProviderSet {
+    /// Discover Start Menu apps and index Desktop, Documents and Downloads.
     pub fn new() -> Self {
-        Self { apps: discover_apps() }
+        let mut files = Vec::new();
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            for sub in ["Desktop", "Documents", "Downloads"] {
+                index_dir(&PathBuf::from(&home).join(sub), 0, &mut files);
+            }
+        }
+        Self { apps: discover_apps(), files }
     }
 
     pub fn app_count(&self) -> usize {
         self.apps.len()
     }
 
-    /// Rank apps for a query (used by the shell for app-only paths and tests).
-    pub fn ranked_apps(&self, query: &str) -> Vec<&AppEntry> {
-        fuzzy_rank(query, &self.apps)
+    pub fn file_count(&self) -> usize {
+        self.files.len()
     }
 
-    /// Produce the combined, ranked result list for a query, capped at `max`.
-    pub fn query(&self, query: &str, max: usize) -> Vec<Result> {
-        let mut out: Vec<Result> = Vec::new();
+    /// Combined ranked results, capped at `max`.
+    pub fn query(&self, query: &str, max: usize) -> Vec<LaunchResult> {
         let trimmed = query.trim();
+        let mut out: Vec<LaunchResult> = Vec::new();
 
-        // 1. Calculator: if the whole query evaluates, surface it at the top.
+        if let Some(cmd) = trimmed.strip_prefix('>') {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                out.push(LaunchResult {
+                    title: format!("Run {cmd}"),
+                    detail: "Run as a command (standard user, no elevation)".into(),
+                    kind: ResultKind::Command(cmd.to_string()),
+                });
+            }
+            return out;
+        }
+
         if let Some(answer) = evaluate(trimmed) {
-            out.push(Result {
+            out.push(LaunchResult {
                 title: answer.clone(),
-                detail: format!("{trimmed} = {answer}  \u{2014}  Enter to copy"),
+                detail: format!("{trimmed} = {answer}    Enter copies the result"),
                 kind: ResultKind::Calculator(answer),
             });
         }
 
-        // 2. Applications (primary).
-        for app in self.ranked_apps(trimmed) {
-            out.push(Result {
-                title: app.name.clone(),
-                detail: app.target.to_string_lossy().into_owned(),
-                kind: ResultKind::App(app.target.clone()),
-            });
+        for app in fuzzy_rank(trimmed, &self.apps) {
             if out.len() >= max {
                 return out;
             }
+            out.push(LaunchResult {
+                title: app.name.clone(),
+                detail: "Application".into(),
+                kind: ResultKind::App(app.target.clone()),
+            });
         }
 
-        // 3. Explicit command: a leading '>' runs the rest as a command.
-        if let Some(cmd) = trimmed.strip_prefix('>') {
-            let cmd = cmd.trim();
-            if !cmd.is_empty() {
-                out.push(Result {
-                    title: format!("Run: {cmd}"),
-                    detail: "Execute as a shell command".into(),
-                    kind: ResultKind::Command(cmd.to_string()),
+        // Files only for real queries; an empty query shows applications.
+        if trimmed.chars().count() >= 2 {
+            let q = trimmed.to_lowercase();
+            let mut hits: Vec<(i32, &FileEntry)> = self
+                .files
+                .iter()
+                .filter_map(|f| score(&q, &f.name_lower).map(|s| (s, f)))
+                .collect();
+            hits.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, f) in hits.into_iter().take(max.saturating_sub(out.len())) {
+                out.push(LaunchResult {
+                    title: f.name.clone(),
+                    detail: f.path.to_string_lossy().into_owned(),
+                    kind: ResultKind::File(f.path.clone()),
                 });
             }
         }
-
         out.truncate(max);
         out
     }
 
-    /// Execute the action for a result row.
-    pub fn activate(&self, r: &Result) -> aether_core::Result<()> {
+    /// Perform a row's action. Calculator copy is handled by the shell, which
+    /// owns the window required by the Windows clipboard API.
+    pub fn activate(&self, r: &LaunchResult) -> aether_core::Result<()> {
         match &r.kind {
-            ResultKind::App(path) | ResultKind::File(path) => {
-                launch(&AppEntry { name: r.title.clone(), target: path.clone() })
-            }
+            ResultKind::App(p) | ResultKind::File(p) => open_path(p),
             ResultKind::Command(cmd) => run_command(cmd),
-            ResultKind::Calculator(_) => Ok(()), // copy handled by shell clipboard
+            ResultKind::Calculator(_) => Ok(()),
         }
     }
 }
@@ -104,15 +142,50 @@ impl Default for ProviderSet {
     }
 }
 
-/// Run a user-typed command through the shell. Never auto-elevates.
+fn index_dir(dir: &Path, depth: usize, out: &mut Vec<FileEntry>) {
+    if depth > FILE_INDEX_DEPTH || out.len() >= FILE_INDEX_LIMIT {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if out.len() >= FILE_INDEX_LIMIT {
+            return;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        out.push(FileEntry { name_lower: name.to_lowercase(), name, path: path.clone() });
+        // Do not follow symlinks/junctions (e.g. legacy "My Music" junctions).
+        if ft.is_dir() && !ft.is_symlink() {
+            index_dir(&path, depth + 1, out);
+        }
+    }
+}
+
+/// Split a typed command into program and arguments, then ShellExecute it.
+/// Arguments are passed separately, never concatenated into a cmd.exe string.
 fn run_command(cmd: &str) -> aether_core::Result<()> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let verb = windows::core::w!("open");
-    let file = HSTRING::from(cmd);
+    let (program, args) = match cmd.split_once(' ') {
+        Some((p, a)) => (p, a.trim()),
+        None => (cmd, ""),
+    };
+    let file = HSTRING::from(program);
+    let params = HSTRING::from(args);
     let result = unsafe {
-        ShellExecuteW(None, verb, PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+        ShellExecuteW(
+            None,
+            windows::core::w!("open"),
+            PCWSTR(file.as_ptr()),
+            if args.is_empty() { PCWSTR::null() } else { PCWSTR(params.as_ptr()) },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
     };
     if result.0 as isize > 32 {
         Ok(())
@@ -121,29 +194,32 @@ fn run_command(cmd: &str) -> aether_core::Result<()> {
     }
 }
 
-/// Minimal infix calculator: +, -, *, /, parentheses, decimals. Returns the
-/// formatted answer, or None when the query is not a complete expression.
+/// Infix calculator: + - * / ^ %, parentheses, decimals, unary minus.
+/// Returns None unless the entire query is a valid expression with an operator.
 pub fn evaluate(expr: &str) -> Option<String> {
     let expr = expr.trim();
-    // Only treat as math if it contains an operator and only valid characters.
-    if expr.is_empty()
-        || !expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'/'))
-        || !expr
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'*' | b'/' | b'.' | b'(' | b')' | b' '))
-    {
+    let has_op = expr.bytes().skip(1).any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%'));
+    let valid = expr.bytes().all(|b| {
+        b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'.' | b'(' | b')' | b' ')
+    });
+    if expr.is_empty() || !has_op || !valid {
         return None;
     }
-    let mut parser = Parser { bytes: expr.as_bytes(), pos: 0 };
-    let value = parser.expr()?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
+    let mut p = Parser { bytes: expr.as_bytes(), pos: 0 };
+    let v = p.expr()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() || !v.is_finite() {
         return None;
     }
-    if value.fract().abs() < 1e-9 {
-        Some(format!("{}", value.round() as i64))
+    Some(format_number(v))
+}
+
+fn format_number(v: f64) -> String {
+    if v.fract().abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
     } else {
-        Some(format!("{value:.6}").trim_end_matches('0').trim_end_matches('.').to_string())
+        let s = format!("{v:.8}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
@@ -152,9 +228,9 @@ struct Parser<'a> {
     pos: usize,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos] == b' ' {
+        while self.bytes.get(self.pos) == Some(&b' ') {
             self.pos += 1;
         }
     }
@@ -163,40 +239,73 @@ impl<'a> Parser<'a> {
         self.bytes.get(self.pos).copied()
     }
     fn expr(&mut self) -> Option<f64> {
-        let mut value = self.term()?;
+        let mut v = self.term()?;
         loop {
             match self.peek() {
-                Some(b'+') => { self.pos += 1; value += self.term()?; }
-                Some(b'-') => { self.pos += 1; value -= self.term()?; }
-                _ => break,
+                Some(b'+') => {
+                    self.pos += 1;
+                    v += self.term()?;
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    v -= self.term()?;
+                }
+                _ => return Some(v),
             }
         }
-        Some(value)
     }
     fn term(&mut self) -> Option<f64> {
-        let mut value = self.factor()?;
+        let mut v = self.power()?;
         loop {
             match self.peek() {
-                Some(b'*') => { self.pos += 1; value *= self.factor()?; }
+                Some(b'*') => {
+                    self.pos += 1;
+                    v *= self.power()?;
+                }
                 Some(b'/') => {
                     self.pos += 1;
-                    let d = self.factor()?;
-                    if d == 0.0 { return None; }
-                    value /= d;
+                    let d = self.power()?;
+                    if d == 0.0 {
+                        return None;
+                    }
+                    v /= d;
                 }
-                _ => break,
+                Some(b'%') => {
+                    self.pos += 1;
+                    let d = self.power()?;
+                    if d == 0.0 {
+                        return None;
+                    }
+                    v %= d;
+                }
+                _ => return Some(v),
             }
         }
-        Some(value)
+    }
+    fn power(&mut self) -> Option<f64> {
+        let base = self.factor()?;
+        if self.peek() == Some(b'^') {
+            self.pos += 1;
+            let exp = self.power()?;
+            return Some(base.powf(exp));
+        }
+        Some(base)
     }
     fn factor(&mut self) -> Option<f64> {
         match self.peek() {
-            Some(b'-') => { self.pos += 1; Some(-self.factor()?) }
-            Some(b'+') => { self.pos += 1; self.factor() }
+            Some(b'-') => {
+                self.pos += 1;
+                Some(-self.factor()?)
+            }
             Some(b'(') => {
                 self.pos += 1;
                 let v = self.expr()?;
-                if self.peek() == Some(b')') { self.pos += 1; Some(v) } else { None }
+                if self.peek() == Some(b')') {
+                    self.pos += 1;
+                    Some(v)
+                } else {
+                    None
+                }
             }
             _ => self.number(),
         }
@@ -204,9 +313,7 @@ impl<'a> Parser<'a> {
     fn number(&mut self) -> Option<f64> {
         self.skip_ws();
         let start = self.pos;
-        while self.pos < self.bytes.len()
-            && (self.bytes[self.pos].is_ascii_digit() || self.bytes[self.pos] == b'.')
-        {
+        while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
             self.pos += 1;
         }
         if self.pos == start {
@@ -220,25 +327,52 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
 
+    fn empty() -> ProviderSet {
+        ProviderSet { apps: vec![], files: vec![] }
+    }
+
     #[test]
     fn calculator_basic() {
         assert_eq!(evaluate("2+2"), Some("4".into()));
         assert_eq!(evaluate("10 / 4"), Some("2.5".into()));
         assert_eq!(evaluate("2 * (3 + 4)"), Some("14".into()));
+        assert_eq!(evaluate("2^10"), Some("1024".into()));
         assert_eq!(evaluate("-5 + 8"), Some("3".into()));
+        assert_eq!(evaluate("17 % 5"), Some("2".into()));
     }
 
     #[test]
     fn calculator_rejects_non_math() {
         assert_eq!(evaluate("notepad"), None);
-        assert_eq!(evaluate(""), None);
+        assert_eq!(evaluate("42"), None);
         assert_eq!(evaluate("1/0"), None);
+        assert_eq!(evaluate("(1+2"), None);
     }
 
     #[test]
-    fn command_prefix_produces_command() {
-        let set = ProviderSet { apps: vec![] };
-        let r = set.query("> ping localhost", 10);
-        assert!(r.iter().any(|x| matches!(x.kind, ResultKind::Command(_))));
+    fn command_prefix() {
+        let r = empty().query("> ping localhost", 8);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].kind, ResultKind::Command("ping localhost".into()));
+    }
+
+    #[test]
+    fn calculator_row_first() {
+        let r = empty().query("3*3", 8);
+        assert_eq!(r[0].kind, ResultKind::Calculator("9".into()));
+    }
+
+    #[test]
+    fn files_indexed_from_real_directory() {
+        let root = std::env::temp_dir().join("aether_launcher_index_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("quarterly-report.txt"), b"x").unwrap();
+        let mut files = Vec::new();
+        index_dir(&root, 0, &mut files);
+        let set = ProviderSet { apps: vec![], files };
+        let r = set.query("quarterly", 8);
+        assert!(r.iter().any(|x| x.title == "quarterly-report.txt"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
