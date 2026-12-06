@@ -42,15 +42,13 @@ jobs:
           (Get-FileHash $exe -Algorithm SHA256).Hash + '  AETHER.exe' |
             Set-Content target/SHA256SUMS.txt
 
-      # WiX v7 requires interactive acceptance of the Open Source Maintenance
-      # Fee EULA, which a runner cannot do. v4 is the last freely usable line.
       - name: Install WiX 4
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 4.0.5
           wix extension add -g WixToolset.UI.wixext/4.0.5
 
-      - name: Build MSI installer
+      - name: Build x64 MSI installer
         shell: pwsh
         run: |
           wix build packaging/wix/aether.wxs `
@@ -60,57 +58,53 @@ jobs:
           (Get-FileHash target/AETHER-Setup-x64.msi -Algorithm SHA256).Hash + '  AETHER-Setup-x64.msi' |
             Add-Content target/SHA256SUMS.txt
 
-      # Installs the MSI silently, confirms the payload and shortcuts exist,
-      # launches the executable to prove it survives real startup, then
-      # uninstalls and confirms every file and shortcut is removed.
       - name: Install, startup and uninstall test
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $msi = (Resolve-Path target/AETHER-Setup-x64.msi).Path
-          $log = 'target/install.log'
+          $installLog = 'target/install.log'
+          $uninstallLog = 'target/uninstall.log'
 
-          Write-Host '--- installing ---'
-          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart /l*v `"$log`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 60; throw "install failed: $($p.ExitCode)" }
+          Write-Host '--- installing MSI ---'
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart /l*v `"$installLog`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-Content $installLog -Tail 80
+            throw "install failed: $($p.ExitCode)"
+          }
 
           $installed = 'C:\Program Files\AETHER OS\AETHER.exe'
-          if (-not (Test-Path $installed)) { throw 'payload missing after install' }
           $startMenu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\AETHER OS\AETHER OS.lnk"
+          $desktop = "$env:Public\Desktop\AETHER OS.lnk"
+          if (-not (Test-Path $installed)) { throw 'payload missing after install' }
           if (-not (Test-Path $startMenu)) { throw 'Start Menu shortcut missing' }
-          Write-Host "installed size: $((Get-Item $installed).Length) bytes"
+          if (-not (Test-Path $desktop)) { throw 'desktop shortcut missing' }
+          Write-Host "installed payload: $((Get-Item $installed).Length) bytes"
 
-          Write-Host '--- startup test ---'
-          # Headless runners have no interactive desktop session, so the GPU
-          # path may fail. The requirement here is that the process starts and
-          # writes a diagnostic log rather than dying instantly or hanging.
-          $proc = Start-Process $installed -PassThru
-          Start-Sleep -Seconds 12
-          $alive = -not $proc.HasExited
-          $logDir = "$env:APPDATA\AETHER\logs\aether.log"
-          if ($alive) {
-            Write-Host 'process is running after 12s'
-            Stop-Process -Id $proc.Id -Force
-          } else {
-            Write-Host "process exited with code $($proc.ExitCode)"
-          }
-          if (Test-Path $logDir) {
-            Write-Host '--- diagnostic log ---'
-            Get-Content $logDir -Tail 40
-            Copy-Item $logDir target/startup-diagnostics.log -Force
-          } else {
-            Write-Warning 'no diagnostic log was written'
-          }
-          if (-not $alive -and $proc.ExitCode -ne 0) {
-            throw "AETHER.exe exited with code $($proc.ExitCode) on startup"
-          }
+          Write-Host '--- deterministic startup smoke test ---'
+          Remove-Item "$env:APPDATA\AETHER\logs\aether.log" -Force -ErrorAction SilentlyContinue
+          $proc = Start-Process $installed -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "startup smoke test failed: $($proc.ExitCode)" }
+          $appLog = "$env:APPDATA\AETHER\logs\aether.log"
+          if (-not (Test-Path $appLog)) { throw 'application wrote no diagnostic log' }
+          Get-Content $appLog -Tail 80
+          $content = Get-Content $appLog -Raw
+          if ($content -notmatch 'window created') { throw 'startup did not create a native window' }
+          if ($content -notmatch 'renderer initialized') { throw 'startup did not initialize renderer' }
+          if ($content -notmatch 'first frame rendered') { throw 'startup did not render/present first frame' }
+          if ($content -notmatch 'exit code 0') { throw 'startup did not exit cleanly' }
+          Copy-Item $appLog target/startup-diagnostics.log -Force
 
-          Write-Host '--- uninstalling ---'
-          $u = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /quiet /norestart" -Wait -PassThru
-          if ($u.ExitCode -ne 0) { throw "uninstall failed: $($u.ExitCode)" }
+          Write-Host '--- uninstalling MSI ---'
+          $u = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /quiet /norestart /l*v `"$uninstallLog`"" -Wait -PassThru
+          if ($u.ExitCode -ne 0) {
+            Get-Content $uninstallLog -Tail 80
+            throw "uninstall failed: $($u.ExitCode)"
+          }
           if (Test-Path $installed) { throw 'payload remained after uninstall' }
           if (Test-Path $startMenu) { throw 'Start Menu shortcut remained after uninstall' }
-          Write-Host 'install, startup and uninstall verified'
+          if (Test-Path $desktop) { throw 'desktop shortcut remained after uninstall' }
+          Write-Host 'install, native startup, first render and uninstall verified'
 
       - name: Upload portable executable
         if: always()
@@ -141,4 +135,5 @@ jobs:
           if-no-files-found: ignore
           path: |
             target/install.log
+            target/uninstall.log
             target/startup-diagnostics.log
