@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+ "crates/aether-core", "crates/aether-renderer", "crates/aether-glass", "crates/aether-shell",
+ "crates/aether-launcher", "crates/aether-indexer", "crates/aether-files", "crates/aether-preview",
+ "crates/aether-dock", "crates/aether-notch", "crates/aether-widgets", "crates/aether-taskmanager",
+ "crates/aether-windowmanager", "crates/aether-automation", "crates/aether-extensions",
+ "crates/aether-security", "crates/aether-settings", "crates/aether-updater",
+ "crates/aether-watchdog", "crates/aether-installer"
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+windows = "0.58.0"
+thiserror = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sysinfo = "0.31"
+parking_lot = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

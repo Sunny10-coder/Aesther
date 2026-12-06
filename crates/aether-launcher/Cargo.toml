@@ -1,0 +1,8 @@
+[package]
+name="aether-launcher"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+[dependencies]
+aether-core={path="../aether-core"}
+windows={workspace=true,features=["Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"]}

@@ -1,0 +1,7 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[alias]
+b = "build --release"
+c = "check --workspace"
+t = "test --workspace"
