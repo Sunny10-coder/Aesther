@@ -12,8 +12,8 @@ use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESUL
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect, GetStockObject,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH, PAINTSTRUCT, PS_SOLID,
-    TRANSPARENT, WHITE_BRUSH,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH, PAINTSTRUCT,
+    PS_SOLID, TRANSPARENT, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -64,7 +64,7 @@ unsafe extern "system" fn collect(window: HWND, lparam: LPARAM) -> BOOL {
     }
     text.truncate(copied as usize);
     let title = String::from_utf16_lossy(&text);
-    if title == "AETHER Dock" {
+    if title == "AETHER Dock" || title == "AETHER Notch" {
         return BOOL(1);
     }
 
@@ -126,7 +126,7 @@ unsafe fn paint(window: HWND) {
     let border = CreatePen(PS_SOLID, 1, COLORREF(0x006d5b50));
     let old_brush = SelectObject(dc, bg);
     let old_pen = SelectObject(dc, border);
-    RoundRect(dc, 0, 0, client.right, client.bottom, 26, 26);
+    let _ = RoundRect(dc, 0, 0, client.right, client.bottom, 26, 26);
 
     if let Ok(guard) = STATE.lock() {
         if let Some(state) = guard.as_ref() {
@@ -141,7 +141,7 @@ unsafe fn paint(window: HWND) {
                 } else {
                     let tile = CreateSolidBrush(COLORREF(0x00e8984a));
                     let old = SelectObject(dc, tile);
-                    Ellipse(dc, x, y, x + size, y + size);
+                    let _ = Ellipse(dc, x, y, x + size, y + size);
                     SelectObject(dc, old);
                     let _ = DeleteObject(tile);
                 }
@@ -154,7 +154,7 @@ unsafe fn paint(window: HWND) {
                     SetTextColor(dc, COLORREF(0x00ffffff));
                     let label_text: String = item.title.chars().take(24).collect();
                     let label: Vec<u16> = label_text.encode_utf16().collect();
-                    TextOutW(dc, x.max(4), 52, &label);
+                    let _ = TextOutW(dc, x.max(4), 52, &label);
                 }
             }
         }
@@ -204,28 +204,32 @@ unsafe fn update_hover(window: HWND) {
     }
     let inside = point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom;
     if !inside {
+        let mut changed = false;
         if let Ok(mut guard) = STATE.lock() {
             if let Some(state) = guard.as_mut() {
-                if state.hovered.take().is_some() {
-                    let _ = InvalidateRect(window, None, false);
-                }
+                changed = state.hovered.take().is_some();
             }
+        }
+        if changed {
+            let _ = InvalidateRect(window, None, false);
         }
     }
 }
 
-extern "system" fn wndproc(window: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> LRESULT {
+extern "system" fn wndproc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CREATE => {
-                *STATE.lock().unwrap() = Some(State { items: Vec::new(), hovered: None });
+                if let Ok(mut guard) = STATE.lock() {
+                    *guard = Some(State { items: Vec::new(), hovered: None });
+                }
                 refresh_items(window);
                 SetTimer(window, TIMER_REFRESH, 1500, None);
                 SetTimer(window, TIMER_HOVER, 100, None);
                 LRESULT(0)
             }
             WM_TIMER => {
-                if _wp.0 == TIMER_REFRESH {
+                if wp.0 == TIMER_REFRESH {
                     refresh_items(window);
                 } else {
                     update_hover(window);
@@ -249,12 +253,13 @@ extern "system" fn wndproc(window: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> L
             }
             WM_LBUTTONUP => {
                 let x = (lp.0 as u32 & 0xffff) as i16 as i32;
-                if let Ok(guard) = STATE.lock() {
-                    if let Some(state) = guard.as_ref() {
-                        if let Some(index) = hit_index(x, state.items.len()) {
-                            activate(&state.items[index]);
-                        }
-                    }
+                let target = STATE.lock().ok().and_then(|guard| {
+                    guard.as_ref().and_then(|state| {
+                        hit_index(x, state.items.len()).map(|index| state.items[index].clone())
+                    })
+                });
+                if let Some(item) = target {
+                    activate(&item);
                 }
                 LRESULT(0)
             }
@@ -267,7 +272,7 @@ extern "system" fn wndproc(window: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> L
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            _ => DefWindowProcW(window, msg, _wp, lp),
+            _ => DefWindowProcW(window, msg, wp, lp),
         }
     }
 }
@@ -311,7 +316,7 @@ fn main() {
         let _ = DwmSetWindowAttribute(
             window,
             DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as _,
+            &backdrop as *const _ as *const c_void,
             size_of::<i32>() as u32,
         );
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);

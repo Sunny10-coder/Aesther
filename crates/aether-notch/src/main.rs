@@ -2,7 +2,7 @@
 //! AETHER-Notch.exe: Dynamic Top Notch. A top-centre pill that morphs with a
 //! spring between states driven by real activity: the current media session
 //! (title, artist, play state), battery (percent, charging, low) and the clock.
-//! Hovering expands it; clicking the media area toggles play/pause.
+//! Hovering expands it; clicking toggles play/pause when media is active.
 
 use aether_notch::{resolve_state, target_height, target_width, Activity, Spring, State};
 use std::ffi::c_void;
@@ -16,12 +16,11 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject,
-    RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH, PAINTSTRUCT, PS_SOLID,
-    TRANSPARENT, WHITE_BRUSH,
+    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, HBRUSH, HDC,
+    PAINTSTRUCT, PS_SOLID, TRANSPARENT, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::GetSystemPowerStatus;
-use windows::Win32::System::Power::SYSTEM_POWER_STATUS;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,7 +32,6 @@ struct NotchState {
     state: State,
     width: Spring,
     height: Spring,
-    hovered: bool,
     last: Instant,
 }
 
@@ -41,10 +39,10 @@ static STATE: Mutex<Option<NotchState>> = Mutex::new(None);
 
 fn read_battery(activity: &mut Activity) {
     let mut status = SYSTEM_POWER_STATUS::default();
-    if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
-        activity.battery_percent = (status.BatteryLifePercent != 255).then_some(status.BatteryLifePercent);
-        activity.battery_charging = status.ACLineStatus == 1 && status.BatteryLifePercent != 255;
-        activity.battery_low = activity.battery_percent.is_some_and(|p| p <= 15);
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.BatteryLifePercent != 255 {
+        activity.battery_percent = Some(status.BatteryLifePercent);
+        activity.battery_charging = status.ACLineStatus == 1;
+        activity.battery_low = status.BatteryLifePercent <= 15;
     } else {
         activity.battery_percent = None;
         activity.battery_charging = false;
@@ -85,8 +83,8 @@ fn toggle_media() {
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else { return };
     let Ok(manager) = op.get() else { return };
     let Ok(session) = manager.GetCurrentSession() else { return };
-    if let Ok(op) = session.TryTogglePlayPauseAsync() {
-        let _ = op.get();
+    if let Ok(toggle) = session.TryTogglePlayPauseAsync() {
+        let _ = toggle.get();
     }
 }
 
@@ -102,11 +100,15 @@ unsafe fn layout(window: HWND, width: f32, height: f32) {
     let _ = SetWindowPos(window, HWND_TOPMOST, (screen_w - w) / 2, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-unsafe fn draw_text(dc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str, color: u32) {
+unsafe fn draw_text(dc: HDC, x: i32, y: i32, text: &str, color: u32) {
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(color));
     let wide: Vec<u16> = text.encode_utf16().collect();
-    TextOutW(dc, x, y, &wide);
+    let _ = TextOutW(dc, x, y, &wide);
+}
+
+fn battery_label(activity: &Activity) -> String {
+    activity.battery_percent.map(|p| format!("{p}%")).unwrap_or_default()
 }
 
 unsafe fn paint(window: HWND) {
@@ -120,7 +122,7 @@ unsafe fn paint(window: HWND) {
     let old_brush = SelectObject(dc, bg);
     let old_pen = SelectObject(dc, border);
     let radius = client.bottom.min(36);
-    RoundRect(dc, 0, -radius, client.right, client.bottom, radius, radius);
+    let _ = RoundRect(dc, 0, -radius, client.right, client.bottom, radius, radius);
 
     if let Ok(guard) = STATE.lock() {
         if let Some(s) = guard.as_ref() {
@@ -131,69 +133,60 @@ unsafe fn paint(window: HWND) {
             let clock = clock_text();
             let w = client.right;
             match s.state {
-                State::Idle => {
-                    draw_text(dc, w / 2 - 20, 8, &clock, white);
-                }
+                State::Idle => draw_text(dc, w / 2 - 20, 8, &clock, white),
                 State::Compact => {
-                    let pct = s.activity.battery_percent.map(|p| format!("{p}%")).unwrap_or_default();
                     draw_text(dc, 16, 13, &clock, white);
-                    draw_text(dc, w - 90, 13, &format!("\u{26A1} {pct}"), accent);
+                    draw_text(dc, w - 90, 13, &format!("Charging {}", battery_label(&s.activity)), accent);
                 }
                 State::Media | State::DualActivity => {
-                    let title = s.activity.media_title.clone().unwrap_or_default();
-                    let title: String = title.chars().take(28).collect();
-                    let glyph = if s.activity.media_playing { "\u{25B6}" } else { "\u{23F8}" };
+                    let title: String = s.activity.media_title.clone().unwrap_or_default().chars().take(28).collect();
+                    let glyph = if s.activity.media_playing { "Playing" } else { "Paused" };
                     draw_text(dc, 16, 13, glyph, accent);
-                    draw_text(dc, 40, 13, &title, white);
+                    draw_text(dc, 80, 13, &title, white);
                     if s.state == State::DualActivity {
-                        let pct = s.activity.battery_percent.map(|p| format!("{p}%")).unwrap_or_default();
-                        draw_text(dc, w - 70, 13, &format!("\u{26A1}{pct}"), accent);
+                        draw_text(dc, w - 60, 13, &battery_label(&s.activity), accent);
                     } else {
                         draw_text(dc, w - 54, 13, &clock, muted);
                     }
                 }
                 State::Warning => {
-                    let pct = s.activity.battery_percent.map(|p| format!("{p}%")).unwrap_or_default();
-                    draw_text(dc, 16, 13, &format!("Low battery {pct}"), warn);
+                    draw_text(dc, 16, 13, &format!("Low battery {}", battery_label(&s.activity)), warn);
                     draw_text(dc, w - 54, 13, &clock, muted);
                 }
                 State::Expanded => {
                     draw_text(dc, 20, 14, &clock, white);
-                    match (&s.activity.media_title, &s.activity.media_artist) {
-                        (Some(t), artist) => {
-                            let glyph = if s.activity.media_playing { "\u{25B6} Playing" } else { "\u{23F8} Paused" };
-                            draw_text(dc, 20, 44, glyph, accent);
+                    match &s.activity.media_title {
+                        Some(t) => {
+                            let status = if s.activity.media_playing { "Playing" } else { "Paused" };
+                            draw_text(dc, 20, 44, status, accent);
                             let t: String = t.chars().take(40).collect();
                             draw_text(dc, 20, 68, &t, white);
-                            if let Some(a) = artist {
+                            if let Some(a) = &s.activity.media_artist {
                                 let a: String = a.chars().take(40).collect();
                                 draw_text(dc, 20, 90, &a, muted);
                             }
                             draw_text(dc, 20, 118, "Click to play / pause", muted);
                         }
-                        (None, _) => {
-                            draw_text(dc, 20, 44, "No media session", muted);
-                        }
+                        None => draw_text(dc, 20, 44, "No media session", muted),
                     }
                     match s.activity.battery_percent {
                         Some(p) => {
+                            let color = if s.activity.battery_low { warn } else { accent };
                             let label = if s.activity.battery_charging { format!("Charging {p}%") } else { format!("Battery {p}%") };
-                            draw_text(dc, w - 150, 14, &label, if s.activity.battery_low { warn } else { accent });
+                            draw_text(dc, w - 150, 14, &label, color);
                             let bar = RECT { left: w - 150, top: 40, right: w - 20, bottom: 48 };
                             let track = CreateSolidBrush(COLORREF(0x00332a24));
                             FillRect(dc, &bar, track);
                             let _ = DeleteObject(track);
                             let fill = RECT { left: w - 150, top: 40, right: w - 150 + (130 * p as i32) / 100, bottom: 48 };
-                            let fb = CreateSolidBrush(COLORREF(if s.activity.battery_low { warn } else { accent }));
+                            let fb = CreateSolidBrush(COLORREF(color));
                             FillRect(dc, &fill, fb);
                             let _ = DeleteObject(fb);
                         }
                         None => draw_text(dc, w - 150, 14, "No battery", muted),
                     }
                 }
-                _ => {
-                    draw_text(dc, 16, 13, &clock, white);
-                }
+                _ => draw_text(dc, 16, 13, &clock, white),
             }
         }
     }
@@ -218,15 +211,17 @@ unsafe fn hover_inside(window: HWND) -> bool {
 }
 
 unsafe fn frame(window: HWND) {
+    let hovered = hover_inside(window);
     let mut apply: Option<(f32, f32)> = None;
+    let mut state_changed = false;
     if let Ok(mut guard) = STATE.lock() {
         if let Some(s) = guard.as_mut() {
             let now = Instant::now();
             let dt = now.duration_since(s.last).as_secs_f32();
             s.last = now;
-            let hovered = hover_inside(window);
-            s.hovered = hovered;
-            s.state = resolve_state(&s.activity, hovered);
+            let next = resolve_state(&s.activity, hovered);
+            state_changed = next != s.state;
+            s.state = next;
             let tw = target_width(s.state);
             let th = target_height(s.state);
             if !(s.width.settled(tw) && s.height.settled(th)) {
@@ -238,6 +233,8 @@ unsafe fn frame(window: HWND) {
     }
     if let Some((w, h)) = apply {
         layout(window, w, h);
+    }
+    if apply.is_some() || state_changed {
         let _ = InvalidateRect(window, None, false);
     }
 }
@@ -246,14 +243,11 @@ unsafe fn poll_activity(window: HWND) {
     let mut activity = Activity::default();
     read_battery(&mut activity);
     read_media(&mut activity);
-    let mut changed = false;
     if let Ok(mut guard) = STATE.lock() {
         if let Some(s) = guard.as_mut() {
-            changed = s.activity != activity;
             s.activity = activity;
         }
     }
-    let _ = changed;
     let _ = InvalidateRect(window, None, false);
 }
 
@@ -261,14 +255,15 @@ extern "system" fn wndproc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     unsafe {
         match msg {
             WM_CREATE => {
-                *STATE.lock().unwrap() = Some(NotchState {
-                    activity: Activity::default(),
-                    state: State::Idle,
-                    width: Spring::new(target_width(State::Idle), 18.0),
-                    height: Spring::new(target_height(State::Idle), 18.0),
-                    hovered: false,
-                    last: Instant::now(),
-                });
+                if let Ok(mut guard) = STATE.lock() {
+                    *guard = Some(NotchState {
+                        activity: Activity::default(),
+                        state: State::Idle,
+                        width: Spring::new(target_width(State::Idle), 18.0),
+                        height: Spring::new(target_height(State::Idle), 18.0),
+                        last: Instant::now(),
+                    });
+                }
                 layout(window, target_width(State::Idle), target_height(State::Idle));
                 poll_activity(window);
                 SetTimer(window, TIMER_FRAME, 8, None);
@@ -284,7 +279,11 @@ extern "system" fn wndproc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let has_media = STATE.lock().ok().and_then(|g| g.as_ref().map(|s| s.activity.media_title.is_some())).unwrap_or(false);
+                let has_media = STATE
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.activity.media_title.is_some()))
+                    .unwrap_or(false);
                 if has_media {
                     toggle_media();
                     poll_activity(window);
