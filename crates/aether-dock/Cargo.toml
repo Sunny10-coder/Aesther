@@ -9,11 +9,7 @@ name = "AETHER-Dock"
 path = "src/main.rs"
 
 [dependencies]
-aether-core = { path = "../aether-core" }
-aether-launcher = { path = "../aether-launcher" }
 serde.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -22,6 +18,5 @@ features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
-  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging"
 ]
