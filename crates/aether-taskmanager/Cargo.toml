@@ -1,7 +1,22 @@
 [package]
-name="aether-taskmanager"
-version.workspace=true
-edition.workspace=true
-license.workspace=true
+name = "aether-taskmanager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "AETHER-TaskManager"
+path = "src/main.rs"
+
 [dependencies]
-sysinfo.workspace=true
+sysinfo.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging"
+]

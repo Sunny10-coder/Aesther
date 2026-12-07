@@ -1,6 +1,6 @@
 # AETHER OS development status
 
-Updated: 2026-12-07 02:55 (Asia/Dubai). Version 0.2.0.
+Updated: 2026-12-07 10:16 (Asia/Dubai). Version 0.2.0.
 
 ## Verification definitions
 
@@ -10,89 +10,72 @@ Updated: 2026-12-07 02:55 (Asia/Dubai). Version 0.2.0.
 
 A registered widget name is not a completed widget. A shader file is not refraction. A hotkey alone is not a launcher. A green build is not a usable application.
 
-## This session: making the application installable and usable
+## Latest verified baseline
 
-The user reported that after a successful build the application was not installable or usable: it started invisibly, had no way to be reached, and offered no diagnosis when something failed. The following were implemented.
+The latest observed successful run before this commit is **run 32**, commit `08825ebe6c1019e13d0f3c2c34fb48dd2d44d91d`, conclusion success. It compiled the workspace on `windows-latest`, ran tests, built the x64 release executable, built the WiX 4 MSI, ran install/startup/uninstall verification and uploaded artifacts.
 
-### Startup is now visible
+Previously verified behaviour includes:
 
-`AETHER.exe` with no arguments shows the launcher window immediately and centres it on the primary monitor. It no longer starts hidden waiting for a hotkey that may never have registered.
+- `AETHER.exe` starts visibly by default, supports `--background` and deterministic `--smoke-test`, logs startup milestones, and avoids silent startup failure.
+- Windows notification area icon with Open Launcher, Settings, Open Diagnostic Logs and Exit.
+- Global launcher shortcut registration with fallbacks.
+- Direct3D 11/Direct2D/DirectWrite launcher rendering, app/file/calc/command results, first-frame render smoke test and MSI install/uninstall validation.
+- Floating dock process and Dynamic Top Notch process now compile after the `InvalidateRect` import fix, but have not been runtime-observed on a desktop.
 
-- `--background` starts hidden in the tray, for sign-in autostart.
-- `--smoke-test` initialises everything, logs each milestone, renders and presents one frame, then exits 0 (or 2 on failure). No dialogs. This is what CI asserts against.
-- A second instance does not start a second copy; it locates the existing window by class name and posts `WM_SHOW_LAUNCHER` to it.
+## This commit: graphical Task Manager batch
 
-### Notification area icon
+Added `AETHER-TaskManager.exe` as a real native Win32 graphical process monitor in `crates/aether-taskmanager/src/main.rs`.
 
-`Shell_NotifyIconW` adds a tray icon with a right-click menu: Open Launcher, Settings, Open Diagnostic Logs, Exit. Left-click opens the launcher. The icon is removed on `WM_NCDESTROY`. If the shell refuses the icon, startup continues and the failure is logged; it is not fatal.
+Implemented in this batch:
 
-### Shortcut registration no longer silently fails
+- Separate native process so Task Manager UI failure cannot take down the launcher.
+- Win32/GDI graphical interface with a DWM backdrop.
+- Live CPU and RAM graphs refreshed once per second.
+- Process table sorted by CPU usage with PID, name, CPU percentage and memory usage.
+- Mouse wheel scrolling.
+- Row selection.
+- Double-click safe end-process flow with `MessageBoxW` confirmation before calling `TaskManager::end_process`.
+- Cargo binary target `AETHER-TaskManager` added to `crates/aether-taskmanager/Cargo.toml`, so the Windows workflow builds it with the rest of the workspace.
 
-`register_launcher_hotkey` tries, in order: Alt+Space (if enabled), the configured `fallback_hotkey`, Ctrl+Alt+Space, Win+Alt+A. The first that registers wins and is recorded in `config.toml` as `active_hotkey`. `parse_hotkey` understands Ctrl/Alt/Win plus a letter, digit or Space, and has unit tests. If every candidate fails, the application still starts and the UI footer says so in plain words. The active shortcut is always shown in the launcher footer.
+Not yet done in this Task Manager batch:
 
-### Persistent diagnostics
-
-Every run appends to `%APPDATA%\AETHER\logs\aether.log` with the version, a unix timestamp and the command line. The log rotates to `aether.old.log` past 2 MB. Milestones logged: window created, renderer initialized (with adapter kind), applications and files indexed, first frame rendered, launcher ready, exit code. Reachable from the tray menu.
-
-### Initialization failures are shown, not swallowed
-
-A fatal error in `run()` produces a `MessageBoxW` naming the error and the full path of the diagnostic log. Suppressed in `--smoke-test` so CI never hangs on a modal dialog.
-
-### Rendering fallbacks
-
-`Renderer::create_device` tries `D3D_DRIVER_TYPE_HARDWARE`, then `D3D_DRIVER_TYPE_WARP`, logging each attempt, and only errors when both fail. The backdrop texture is created pre-filled with an opaque tint, so when `BitBlt` desktop capture is unavailable the glass pass still samples valid pixels instead of undefined memory. Capture failure is a warning, not a startup failure.
-
-### Installer
-
-`packaging/wix/aether.wxs` replaced the one-line per-user stub with a per-machine x64 package at version 0.2.0.0:
-
-- `WixUI_InstallDir` wizard with a licence page and a directory chooser.
-- Installs to `C:\Program Files\AETHER OS`, components marked `Bitness="always64"`.
-- Start Menu shortcut in an `AETHER OS` folder, removed on uninstall.
-- Desktop shortcut controlled by the `INSTALLDESKTOPSHORTCUT` property (default on).
-- `MajorUpgrade` with `AllowSameVersionUpgrades` and `Schedule="afterInstallInitialize"`, so reinstalling the same or a newer version upgrades in place rather than installing alongside.
-- `Launch` condition blocking non-64-bit Windows.
-- The `UpgradeCode` is permanent and must never change.
-
-### CI now tests behaviour, not just compilation
-
-After building the MSI the workflow:
-
-1. Installs it silently with verbose logging.
-2. Asserts the payload, Start Menu shortcut and desktop shortcut all exist.
-3. Deletes any old log, runs `AETHER.exe --smoke-test` and requires exit code 0.
-4. Asserts the diagnostic log contains `window created`, `renderer initialized`, `first frame rendered` and `exit code 0`.
-5. Uninstalls and asserts the payload and both shortcuts are gone.
-
-Artifacts are published as three separate packages: `AETHER-Portable-x64` (exe, checksums, size report), `AETHER-Installer-x64` (MSI, checksums) and `AETHER-Diagnostics` (install log, uninstall log, captured startup log).
+- GPU engine usage, VRAM, disk throughput and attributable network throughput.
+- Process tree indentation and parent/child grouping in the graphical table.
+- Digital signature status, executable path, owner, uptime, priority and CPU affinity controls.
+- Direct2D/DirectWrite version of the UI; this batch intentionally uses Win32/GDI to get a functional graphical management surface into CI quickly.
+- Installer shortcut for `AETHER-TaskManager.exe` and launcher integration command.
 
 ## Verification state
 
 | Item | Status |
 |---|---|
-| Workspace compiles, unit tests pass | CI verified through run 21 (commit 7f5bb16, exe 702,976 bytes) |
-| Usability batch (this session) | Pending run 26; see Actions for the result |
-| MSI installs, payload and shortcuts present | Asserted by CI from this commit onward; first green run confirms |
-| Executable starts, creates window, initializes renderer, renders a frame | Asserted via `--smoke-test` from this commit onward |
-| MSI uninstalls cleanly | Asserted by CI from this commit onward |
+| Workspace compiles, unit tests pass | CI verified through run 32 (`08825ebe`) |
+| MSI installs, payload and shortcuts present | CI behaviour verified through run 32 |
+| Executable starts, creates window, initializes renderer, renders a frame | CI behaviour verified through run 32 |
+| MSI uninstalls cleanly | CI behaviour verified through run 32 |
+| Graphical launcher on real desktop | Not runtime demonstrated |
+| Floating dock on real desktop | Not runtime demonstrated |
+| Dynamic Top Notch on real desktop | Not runtime demonstrated |
+| Graphical Task Manager | Implemented in this commit, pending CI |
 | Anything observed on a real desktop by a person | **Not done** |
 
-The CI runner is headless. It has no GPU and no interactive desktop session, so a passing smoke test proves the code path reaches Present without error on WARP. It does **not** prove the glass looks correct, that the launcher is pleasant to use, or that the tray icon appears where expected. Only running the installer on a real Windows 11 PC proves that.
+The CI runner is headless. It has no interactive desktop session, so a passing smoke test proves the code path reaches Present without error on WARP. It does **not** prove the glass looks correct, that shell windows appear where expected, or that tray/dock/notch/taskmanager interactions feel correct.
 
-## Not implemented
+## Current implementation count, strict
 
-- Dock and floating taskbar: no rendered surface.
-- Dynamic Top Notch: state machine only, nothing drawn.
-- Graphical file manager: no UI. Filesystem operations exist as library functions with tests.
-- Graphical task manager: no UI. Process enumeration and metrics exist as library functions.
-- Widgets: 3 of 72 have a graphical card (CPU, memory, clock). 7 of 72 have live data providers. The other 65 have neither a UI nor a provider and are not counted as complete.
+- Launcher: graphical interface exists with search input, keyboard navigation, app/file/calc/command providers and application launching. Runtime desktop observation still pending.
+- Glass: shader compiles and binds and the renderer captures via BitBlt fallback path; live optical quality is unverified and not called complete.
+- Widgets: 3 of 72 have graphical cards (CPU, memory, clock) in the launcher. 7 of 72 have live data providers. The other 65 are not complete.
+- Dock: rendered Win32 process with real top-level window enumeration, icons, hover magnification and activation. Not runtime demonstrated.
+- Notch: rendered Win32 process with media, battery and clock activity states. Not runtime demonstrated.
+- File manager: no graphical UI. Filesystem operations exist as library functions with tests.
+- Task Manager: graphical process/RAM/CPU UI implemented in this commit, pending CI and desktop observation.
 - Window snapping: zone geometry is implemented and tested, but nothing is rendered and no window is ever moved.
 - Control center, desktop profiles, extension host, automation executor, graphical settings, signed updater, independent crash-recovery process: none implemented.
-- Everything integration, clipboard history, Windows Settings search, unit conversion, Flow plugin compatibility.
-- The optical glass pass samples a real `BitBlt` capture and the HLSL compiles and binds, but no person has looked at the result. Refraction quality is unverified.
+- Everything integration, clipboard history, Windows Settings search, unit conversion, Flow plugin compatibility: not implemented.
 
 ## Exact continuation point
 
-1. Read the result of run 26. If red, the likely causes are: `HOT_KEY_MODIFIERS` bitwise-or type in `parse_hotkey`, `FindWindowW` return type (`Result<HWND>` in windows 0.58), `MessageBoxW` return comparison with `IDOK`, or the `Bitness` attribute on WiX v4 components.
-2. When green, download `AETHER-Installer-x64`, install on a real Windows 11 x64 PC, and record what actually happens: does the window appear, does the glass look like glass, does the tray icon show, does the shortcut work, do apps launch. That observation is the first entry in this file that can be called "runtime demonstrated".
-3. Next implementation batch, in order: the dock as a second DirectComposition surface reusing `Renderer`; then the Dynamic Top Notch with media and battery states; then the graphical task manager, which has the most library code already written and needs only a UI.
+1. Wait for the Windows Build run triggered by this commit. If red, likely compile failure areas are: `sysinfo::refresh_processes` arity, `MessageBoxW` return comparison, `WM_MOUSEWHEEL` high-word extraction, or `windows` 0.58 handle constructors in `AETHER-TaskManager.exe`.
+2. If green, add `AETHER-TaskManager.exe`, `AETHER-Dock.exe` and `AETHER-Notch.exe` as installed payloads and Start Menu shortcuts in `packaging/wix/aether.wxs`, then extend CI to assert those files install and uninstall.
+3. Next product batch: graphical file manager window using the existing `aether-files` operations, with sidebar, breadcrumb, directory table, search and safe copy/move/delete confirmation. Keep the launcher and MSI smoke test green after each batch.
