@@ -1,5 +1,23 @@
 [package]
-name="aether-notch"
-version.workspace=true
-edition.workspace=true
-license.workspace=true
+name = "aether-notch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "AETHER-Notch"
+path = "src/main.rs"
+
+[dependencies.windows]
+workspace = true
+features = [
+  "Foundation",
+  "Media_Control",
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Power",
+  "Win32_System_SystemInformation",
+  "Win32_UI_WindowsAndMessaging"
+]
