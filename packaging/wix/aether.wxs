@@ -45,6 +45,33 @@
                 Source="target/x86_64-pc-windows-msvc/release/AETHER.exe"
                 KeyPath="yes" />
         </Component>
+
+        <Component Id="DockExecutable"
+                   Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0005"
+                   Bitness="always64">
+          <File Id="AetherDockExe"
+                Name="AETHER-Dock.exe"
+                Source="target/x86_64-pc-windows-msvc/release/AETHER-Dock.exe"
+                KeyPath="yes" />
+        </Component>
+
+        <Component Id="NotchExecutable"
+                   Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0006"
+                   Bitness="always64">
+          <File Id="AetherNotchExe"
+                Name="AETHER-Notch.exe"
+                Source="target/x86_64-pc-windows-msvc/release/AETHER-Notch.exe"
+                KeyPath="yes" />
+        </Component>
+
+        <Component Id="TaskManagerExecutable"
+                   Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0007"
+                   Bitness="always64">
+          <File Id="AetherTaskManagerExe"
+                Name="AETHER-TaskManager.exe"
+                Source="target/x86_64-pc-windows-msvc/release/AETHER-TaskManager.exe"
+                KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -62,6 +89,32 @@
           <RegistryValue Root="HKLM"
                          Key="Software\AETHER OS"
                          Name="StartMenuShortcut"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+
+        <Component Id="StartMenuCompanionShortcuts"
+                   Guid="7f3c5b2a-1d4e-4a90-9c21-6b0f0a0e0008"
+                   Bitness="always64">
+          <Shortcut Id="StartMenuAetherDock"
+                    Name="AETHER Dock"
+                    Description="Floating application dock"
+                    Target="[INSTALLFOLDER]AETHER-Dock.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="StartMenuAetherNotch"
+                    Name="AETHER Notch"
+                    Description="Dynamic Top Notch with live activities"
+                    Target="[INSTALLFOLDER]AETHER-Notch.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="StartMenuAetherTaskManager"
+                    Name="AETHER Task Manager"
+                    Description="Native process and performance monitor"
+                    Target="[INSTALLFOLDER]AETHER-TaskManager.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\AETHER OS"
+                         Name="CompanionShortcuts"
                          Type="integer"
                          Value="1"
                          KeyPath="yes" />
@@ -90,7 +143,11 @@
 
     <Feature Id="Main" Title="AETHER OS" Description="Launcher, glass renderer and widgets." Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="DockExecutable" />
+      <ComponentRef Id="NotchExecutable" />
+      <ComponentRef Id="TaskManagerExecutable" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="StartMenuCompanionShortcuts" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 

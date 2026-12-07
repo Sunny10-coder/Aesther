@@ -35,12 +35,20 @@ jobs:
       - name: Measure and checksum
         shell: pwsh
         run: |
-          $exe = 'target/x86_64-pc-windows-msvc/release/AETHER.exe'
-          $bytes = (Get-Item $exe).Length
-          "AETHER.exe bytes=$bytes MB=$([Math]::Round($bytes / 1MB, 3))" |
-            Tee-Object -FilePath target/performance.txt
-          (Get-FileHash $exe -Algorithm SHA256).Hash + '  AETHER.exe' |
-            Set-Content target/SHA256SUMS.txt
+          $dir = 'target/x86_64-pc-windows-msvc/release'
+          $names = @('AETHER.exe', 'AETHER-Dock.exe', 'AETHER-Notch.exe', 'AETHER-TaskManager.exe')
+          Remove-Item target/performance.txt -ErrorAction SilentlyContinue
+          Remove-Item target/SHA256SUMS.txt -ErrorAction SilentlyContinue
+          foreach ($n in $names) {
+            $p = Join-Path $dir $n
+            if (-not (Test-Path $p)) { throw "missing build output: $n" }
+            $bytes = (Get-Item $p).Length
+            "$n bytes=$bytes MB=$([Math]::Round($bytes / 1MB, 3))" |
+              Add-Content target/performance.txt
+            (Get-FileHash $p -Algorithm SHA256).Hash + "  $n" |
+              Add-Content target/SHA256SUMS.txt
+          }
+          Get-Content target/performance.txt
 
       - name: Install WiX 4
         shell: pwsh
@@ -73,13 +81,24 @@ jobs:
             throw "install failed: $($p.ExitCode)"
           }
 
-          $installed = 'C:\Program Files\AETHER OS\AETHER.exe'
-          $startMenu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\AETHER OS\AETHER OS.lnk"
+          $root = 'C:\Program Files\AETHER OS'
+          $installed = Join-Path $root 'AETHER.exe'
+          $payload = @('AETHER.exe', 'AETHER-Dock.exe', 'AETHER-Notch.exe', 'AETHER-TaskManager.exe')
+          $menuDir = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\AETHER OS"
+          $startMenu = Join-Path $menuDir 'AETHER OS.lnk'
+          $companions = @('AETHER Dock.lnk', 'AETHER Notch.lnk', 'AETHER Task Manager.lnk')
           $desktop = "$env:Public\Desktop\AETHER OS.lnk"
-          if (-not (Test-Path $installed)) { throw 'payload missing after install' }
+
+          foreach ($f in $payload) {
+            $full = Join-Path $root $f
+            if (-not (Test-Path $full)) { throw "payload missing after install: $f" }
+            Write-Host "installed $f : $((Get-Item $full).Length) bytes"
+          }
           if (-not (Test-Path $startMenu)) { throw 'Start Menu shortcut missing' }
+          foreach ($c in $companions) {
+            if (-not (Test-Path (Join-Path $menuDir $c))) { throw "companion shortcut missing: $c" }
+          }
           if (-not (Test-Path $desktop)) { throw 'desktop shortcut missing' }
-          Write-Host "installed payload: $((Get-Item $installed).Length) bytes"
 
           Write-Host '--- deterministic startup smoke test ---'
           Remove-Item "$env:APPDATA\AETHER\logs\aether.log" -Force -ErrorAction SilentlyContinue
@@ -101,12 +120,17 @@ jobs:
             Get-Content $uninstallLog -Tail 80
             throw "uninstall failed: $($u.ExitCode)"
           }
-          if (Test-Path $installed) { throw 'payload remained after uninstall' }
+          foreach ($f in $payload) {
+            if (Test-Path (Join-Path $root $f)) { throw "payload remained after uninstall: $f" }
+          }
           if (Test-Path $startMenu) { throw 'Start Menu shortcut remained after uninstall' }
+          foreach ($c in $companions) {
+            if (Test-Path (Join-Path $menuDir $c)) { throw "companion shortcut remained: $c" }
+          }
           if (Test-Path $desktop) { throw 'desktop shortcut remained after uninstall' }
           Write-Host 'install, native startup, first render and uninstall verified'
 
-      - name: Upload portable executable
+      - name: Upload portable executables
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -114,6 +138,9 @@ jobs:
           if-no-files-found: warn
           path: |
             target/x86_64-pc-windows-msvc/release/AETHER.exe
+            target/x86_64-pc-windows-msvc/release/AETHER-Dock.exe
+            target/x86_64-pc-windows-msvc/release/AETHER-Notch.exe
+            target/x86_64-pc-windows-msvc/release/AETHER-TaskManager.exe
             target/SHA256SUMS.txt
             target/performance.txt
 
